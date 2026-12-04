@@ -1,22 +1,22 @@
-# Peltor ComTac VI (v0.14)
+# 텍티컬 헤드셋 (v0.15)
 
 **Active Hearing Defender for Windows**
 
 실시간 **5ms 선행예측(Lookahead) 마스터링 브릭월 리미터**, **피크 엔벨로프 작은 소리 증폭(Upward Compression)**, **내장형 고주파 이명(삐 소리) 자동 노치 억제**, **수동 오디오 버퍼 스캔 및 맞춤 적용**을 하나로 통합한 Windows용 데시벨 보호 유틸리티입니다.
 
-![Peltor ComTac VI v0.14 Preview](docs/preview.png)
+![텍티컬 헤드셋 v0.15 Preview](docs/preview.png)
 
 ## 주요 기능
 
 - **5ms Lookahead + 2.5ms FIR 브릭월 리미터**
   - 큰 소리가 출력에 도달하기 5ms 전에 먼저 감지해 2.5ms 선형 램프로 부드럽게 감쇠합니다.
   - 블록 축약 O(N) 선행예측 알고리즘으로 저사양 PC에서도 초저부하로 `0.000 dB` 오버슈트를 보장합니다.
-- **내장형 수류탄/섬광탄 이명(삐 소리) 자동 억제 (기본 내장)**
-  - 별도 설정이나 토글 없이 보호 기능이 켜져 있을 때 `2.2 kHz ~ 15.0 kHz` 대역의 돌출 순음(`+28 dB` 이상, 예: 배그 수류탄 `10.7 kHz -> 10.1 kHz`)을 실시간 자동 추적해 C-SIMD 129-tap FIR 노치 필터로 최대 `-45 dB` 억제합니다.
-  - 증폭 단계 앞단에서 동작하므로 이명 소리가 증폭되지 않으며, 발소리/음성 대역(`200 ~ 4000 Hz`)에는 영향 없이 투명하게 통과합니다.
+- **내장형 고주파 이명(삐 소리) 자동 억제 (기본 내장)**
+  - 별도 설정이나 토글 없이 보호 기능이 켜져 있을 때 `2.2 kHz ~ 15.0 kHz` 대역의 돌출 순음(`+28 dB` 이상)을 실시간 자동 추적해 C-SIMD 129-tap FIR 노치 필터로 최대 `-45 dB` 억제합니다.
+  - 증폭 단계 앞단에서 동작하므로 이명 소리가 증폭되지 않으며, 음성 및 주변음 대역(`200 ~ 4000 Hz`)에는 영향 없이 투명하게 통과합니다.
 - **피크 엔벨로프 작은 소리 증폭 (Pre-Lookahead Upward Compression)**
-  - 그래프의 하늘색 `증폭` 선을 드래그해 `-58 dB ~ -42 dB` 구간의 작은 발소리까지 목표 레벨 근처로 자동 증폭합니다 (최대 `+18 dB`, 거리감 유지).
-  - `-66 dB ~ -60 dB` 구간 부드러운 노이즈 게이트로 완전 무음 노이즈는 증폭하지 않으며, 30ms 수준의 짧은 발소리도 빠르게 감지해 끌어올립니다 (`-60.0 dB`로 내리면 `증폭 OFF`).
+  - 그래프의 하늘색 `증폭` 선을 드래그해 `-58 dB ~ -42 dB` 구간의 작은 소리까지 목표 레벨 근처로 자동 증폭합니다 (최대 `+18 dB`, 거리감 유지).
+  - `-66 dB ~ -60 dB` 구간 부드러운 노이즈 게이트로 완전 무음 노이즈는 증폭하지 않으며, 30ms 수준의 짧은 소리도 빠르게 감지해 끌어올립니다 (`-60.0 dB`로 내리면 `증폭 OFF`).
 - **수동 오디오 버퍼 스캔 & 저사양 PC 무끊김 최적화**
   - `세부 리미터 튜닝`의 **`오디오 버퍼 (Buffer)`** 트랙에서 `스캔` 버튼을 누르면 2.5초간 현재 PC의 실제 오디오 지터를 측정해 권장 수치를 표시하며, `적용` 버튼으로 즉시 반영할 수 있습니다 (20 ~ 100 ms 수동 조절 지원, 상시 백그라운드 감시 없음).
   - **양방향 적응형 클럭 동기화 링버퍼**: 헤드셋 클럭이 VB-CABLE보다 빠르든 느리든 ±0.4% 범위의 비가청 미세 보간으로 버퍼 언더플로우(소리 끊김/깨짐)를 원천 차단합니다.
@@ -25,15 +25,15 @@
 
 ## 사용 방법
 
-1. 공식 디지털 서명 무료 가상 오디오 드라이버 **[VB-CABLE](https://vb-audio.com/Cable/)** 을 1회 설치합니다.
-2. [Releases](https://github.com/M1NUT3M4N/peltor-comtac-vi/releases)에서 `Peltor_ComTac_VI_v0.14.exe`를 다운로드해 실행합니다.
+1. 공식 디지털 서명 무료 가상 오디오 드라이버 **[VB-CABLE](https://vb-audio.com/Cable/)** 을 1회 설치합니다 (64비트 Windows는 `VBCABLE_Setup_x64.exe`를 관리자 권한으로 실행 후 재부팅).
+2. [Releases](https://github.com/M1NUT3M4N/tactical-headset/releases)에서 `Tactical_Headset_v0.15.exe`를 다운로드해 실행합니다.
 3. 앱의 `출력 설정` 옆 **볼륨믹서 아이콘**을 눌러 Windows 볼륨믹서를 엽니다.
-4. 소리를 제한할 게임(앱)의 출력 장치를 **`CABLE Input(VB-Audio Virtual Cable)`** 으로 지정합니다 (입력 장치는 기본값 유지).
+4. 소리를 제한할 앱의 출력 장치를 **`CABLE Input(VB-Audio Virtual Cable)`** 으로 지정합니다 (입력 장치는 기본값 유지).
 5. 그래프에서 노란 선(`상한`)과 하늘 선(`증폭`)을 드래그하거나 마우스 휠로 원하는 dB에 맞춥니다.
-6. 게임 중에는 상단 파형 아이콘으로 그래프를 꺼두면 렌더링 부하 없이 사용할 수 있습니다.
-7. 앱 종료 시에는 볼륨믹서에서 해당 게임의 출력 장치를 다시 `기본값`으로 되돌려주세요.
+6. 사용 중에는 상단 파형 아이콘으로 그래프를 꺼두면 렌더링 부하 없이 사용할 수 있습니다.
+7. 앱 종료 시에는 볼륨믹서에서 해당 앱의 출력 장치를 다시 `기본값`으로 되돌려주세요.
 
-> 설정 파일(`comtac_vi_settings.json`)은 실행 파일(`.exe`)과 같은 폴더에 포터블로 자동 저장됩니다.
+> 설정 파일(`tactical_headset_settings.json`)은 실행 파일(`.exe`)과 같은 폴더에 포터블로 자동 저장됩니다.
 
 ## 소스 실행 및 EXE 빌드
 
@@ -46,7 +46,7 @@
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
-.\.venv\Scripts\python.exe peltor_comtac_vi.py
+.\.venv\Scripts\python.exe tactical_headset.py
 ```
 
 ### 단일 포터블 EXE 빌드
@@ -54,13 +54,13 @@ python -m venv .venv
 .\.venv\Scripts\pip install pyinstaller
 .\build_exe.bat
 ```
-빌드가 완료되면 `dist\Peltor_ComTac_VI_v0.14.exe`가 생성됩니다.
+빌드가 완료되면 `dist\Tactical_Headset_v0.15.exe`가 생성됩니다.
 
 ## 프로젝트 구조
 
 ```text
 .
-├── peltor_comtac_vi.py          # 앱 진입점 및 단일 인스턴스 뮤텍스
+├── tactical_headset.py          # 앱 진입점 및 단일 인스턴스 뮤텍스
 ├── config.py                    # 포터블 JSON 설정 로드/저장
 ├── device_router.py             # Windows Core Audio 장치 감지 및 볼륨 조회
 ├── dsp_limiter.py               # 브릭월 + 피크 업워드 증폭 + C-SIMD FIR 이명 노치 + 적응형 링버퍼
@@ -70,7 +70,7 @@ python -m venv .venv
 │   ├── icons.py                 # 벡터 SVG 아이콘 렌더러
 │   └── styles.py                # QSS 다크 아키텍처 테마
 ├── assets/                      # 앱 아이콘 및 Pretendard 폰트
-├── Peltor_ComTac_VI_v0.14.spec  # PyInstaller 단일 EXE 빌드 스펙
+├── Tactical_Headset_v0.15.spec  # PyInstaller 단일 EXE 빌드 스펙
 ├── build_exe.bat                # EXE 빌드 스크립트
 └── requirements.txt
 ```

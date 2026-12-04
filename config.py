@@ -1,4 +1,4 @@
-"""Configuration persistence for Peltor ComTac VI (Manual-Routing Brickwall Limiter)."""
+"""Configuration persistence for 텍티컬 헤드셋 (Tactical Headset) Brickwall Limiter."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ def _get_app_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
-CONFIG_PATH = _get_app_dir() / "comtac_vi_settings.json"
+CONFIG_PATH = _get_app_dir() / "tactical_headset_settings.json"
 
 
 @dataclass

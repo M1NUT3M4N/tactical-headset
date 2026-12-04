@@ -802,7 +802,7 @@ class LimiterEngine:
         if self._monitor_thread is not None and self._monitor_thread.is_alive():
             return
         self._stop_event.clear()
-        self._monitor_thread = threading.Thread(target=self._run_manager, name="ComTacVIDspManager", daemon=True)
+        self._monitor_thread = threading.Thread(target=self._run_manager, name="TacticalHeadsetDspManager", daemon=True)
         self._monitor_thread.start()
 
     def stop(self) -> None:

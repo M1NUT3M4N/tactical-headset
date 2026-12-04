@@ -1,4 +1,4 @@
-"""Main PySide6 window for Peltor ComTac VI v0.14 (Manual Buffer Scan + 3-Track Tuning)."""
+"""Main PySide6 window for 텍티컬 헤드셋 (Tactical Headset) v0.15."""
 
 from __future__ import annotations
 
@@ -38,8 +38,8 @@ def _get_resource_root() -> Path:
 
 ASSETS_DIR = _get_resource_root() / "assets"
 FONTS_DIR = ASSETS_DIR / "fonts"
-ICON_ICO_PATH = ASSETS_DIR / "peltor_comtac_vi.ico"
-ICON_PNG_PATH = ASSETS_DIR / "peltor_comtac_vi.png"
+ICON_ICO_PATH = ASSETS_DIR / "tactical_headset.ico"
+ICON_PNG_PATH = ASSETS_DIR / "tactical_headset.png"
 
 
 def load_bundled_fonts() -> None:
@@ -140,7 +140,7 @@ class ElidedLabel(QLabel):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Peltor ComTac VI v0.14")
+        self.setWindowTitle("텍티컬 헤드셋 v0.15")
         self.setMinimumSize(620, 415)
         self.resize(780, 490)
 
@@ -235,9 +235,9 @@ class MainWindow(QMainWindow):
         title_col.setSpacing(1)
         title_top = QHBoxLayout()
         title_top.setSpacing(7)
-        lbl_title = QLabel("PELTOR ComTac VI")
+        lbl_title = QLabel("텍티컬 헤드셋")
         lbl_title.setObjectName("TitleLabel")
-        lbl_ver = QLabel("v0.14")
+        lbl_ver = QLabel("v0.15")
         lbl_ver.setObjectName("VersionLabel")
         title_top.addWidget(lbl_title)
         title_top.addWidget(lbl_ver, alignment=Qt.AlignBottom)

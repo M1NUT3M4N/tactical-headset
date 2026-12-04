@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Lean PyInstaller onefile spec for Peltor ComTac VI v0.14 (Manual Buffer Scan + 3-Track Tuning)."""
+"""Lean PyInstaller onefile spec for 텍티컬 헤드셋 (Tactical Headset) v0.15."""
 
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
@@ -7,12 +7,12 @@ sd_datas = collect_data_files('_sounddevice_data')
 sd_bins = collect_dynamic_libs('_sounddevice_data')
 
 a = Analysis(
-    ['peltor_comtac_vi.py'],
+    ['tactical_headset.py'],
     pathex=[],
     binaries=sd_bins,
     datas=[
-        ('assets/peltor_comtac_vi.png', 'assets'),
-        ('assets/peltor_comtac_vi.ico', 'assets'),
+        ('assets/tactical_headset.png', 'assets'),
+        ('assets/tactical_headset.ico', 'assets'),
         ('assets/chevron_down.svg', 'assets'),
         ('assets/fonts/Pretendard-Regular.ttf', 'assets/fonts'),
         ('assets/fonts/Pretendard-Medium.ttf', 'assets/fonts'),
@@ -136,7 +136,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='Peltor_ComTac_VI_v0.14',
+    name='Tactical_Headset_v0.15',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -149,5 +149,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='assets/peltor_comtac_vi.ico',
+    icon='assets/tactical_headset.ico',
 )

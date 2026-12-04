@@ -1,4 +1,4 @@
-"""Entry point for Peltor ComTac VI v0.14."""
+"""Entry point for 텍티컬 헤드셋 (Tactical Headset) v0.15."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ ERROR_ALREADY_EXISTS = 183
 
 def _acquire_single_instance_mutex() -> int | None:
     kernel32 = ctypes.windll.kernel32
-    handle = kernel32.CreateMutexW(None, False, "Global\\Peltor_ComTac_VI_Limiter_Mutex_v1")
+    handle = kernel32.CreateMutexW(None, False, "Global\\Tactical_Headset_Limiter_Mutex_v1")
     if not handle:
         return None
     if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
@@ -39,12 +39,12 @@ def _acquire_single_instance_mutex() -> int | None:
 
 def main() -> int:
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Utility.Peltor.ComTacVI.014")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Utility.TacticalHeadset.015")
     except Exception:
         pass
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Peltor ComTac VI v0.14")
+    app.setApplicationName("텍티컬 헤드셋 v0.15")
     load_bundled_fonts()
     app.setFont(QFont("Pretendard", 9))
     app.setWindowIcon(load_headset_icon())
@@ -53,7 +53,7 @@ def main() -> int:
     if mutex == 0:
         QMessageBox.information(
             None,
-            "Peltor ComTac VI v0.14",
+            "텍티컬 헤드셋 v0.15",
             "이미 실행 중입니다.",
         )
         return 0
