@@ -1,12 +1,10 @@
-# Peltor ComTac VI (v0.13)
+# Peltor ComTac VI (v0.14)
 
 **Active Hearing Defender for Windows**
 
-실시간 **5ms 선행예측(Lookahead) 마스터링 브릭월 리미터**, **피크 엔벨로프 작은 소리 증폭(Upward Compression)**, **내장형 수류탄/섬광탄 이명(삐 소리) 자동 노치 억제**를 하나로 통합한 Windows용 데시벨 보호 유틸리티입니다.
+실시간 **5ms 선행예측(Lookahead) 마스터링 브릭월 리미터**, **피크 엔벨로프 작은 소리 증폭(Upward Compression)**, **내장형 고주파 이명(삐 소리) 자동 노치 억제**, **수동 오디오 버퍼 스캔 및 맞춤 적용**을 하나로 통합한 Windows용 데시벨 보호 유틸리티입니다.
 
-발소리 같은 작은 소리는 거리감을 유지한 채 또렷하게 끌어올리고, 총성이나 수류탄 같은 갑작스러운 폭음은 **0.000 dB 오버슈트**로 차단하며, 피격 후 이어지는 고주파 이명(삐 소리)까지 실시간으로 추적해 억제합니다.
-
-![Peltor ComTac VI v0.13 Preview](docs/preview.png)
+![Peltor ComTac VI v0.14 Preview](docs/preview.png)
 
 ## 주요 기능
 
@@ -19,16 +17,16 @@
 - **피크 엔벨로프 작은 소리 증폭 (Pre-Lookahead Upward Compression)**
   - 그래프의 하늘색 `증폭` 선을 드래그해 `-58 dB ~ -42 dB` 구간의 작은 발소리까지 목표 레벨 근처로 자동 증폭합니다 (최대 `+18 dB`, 거리감 유지).
   - `-66 dB ~ -60 dB` 구간 부드러운 노이즈 게이트로 완전 무음 노이즈는 증폭하지 않으며, 30ms 수준의 짧은 발소리도 빠르게 감지해 끌어올립니다 (`-60.0 dB`로 내리면 `증폭 OFF`).
-- **저사양 PC 무끊김 최적화**
-  - **양방향 적응형 클럭 동기화 링버퍼(40ms)**: 헤드셋 클럭이 VB-CABLE보다 빠르든 느리든 ±0.4% 범위의 비가청 미세 보간으로 버퍼 언더플로우(소리 끊김/깨짐)를 원천 차단합니다.
-  - **25ms WASAPI 하드웨어 여유 버퍼 + 헤드셋 네이티브 샘플레이트 우선**: CPU 점유율이 높은 게임 중에도 오디오 끊김을 방지합니다.
+- **수동 오디오 버퍼 스캔 & 저사양 PC 무끊김 최적화**
+  - `세부 리미터 튜닝`의 **`오디오 버퍼 (Buffer)`** 트랙에서 `스캔` 버튼을 누르면 2.5초간 현재 PC의 실제 오디오 지터를 측정해 권장 수치를 표시하며, `적용` 버튼으로 즉시 반영할 수 있습니다 (20 ~ 100 ms 수동 조절 지원, 상시 백그라운드 감시 없음).
+  - **양방향 적응형 클럭 동기화 링버퍼**: 헤드셋 클럭이 VB-CABLE보다 빠르든 느리든 ±0.4% 범위의 비가청 미세 보간으로 버퍼 언더플로우(소리 끊김/깨짐)를 원천 차단합니다.
   - 자동 프로세스 후킹 및 COM 세션 스캔을 배제하고 순수 Windows 볼륨믹서 수동 연결만 사용합니다.
   - 배경 그리드 캐싱 및 SIMD 코스메틱 곡선 렌더링(15 FPS)으로 메인 스레드 부하를 극소화했으며, 상단 파형 아이콘으로 그래프를 수동으로 끄면 `0 FPS` 정지 및 `1 Hz` 유휴로 전환됩니다.
 
 ## 사용 방법
 
 1. 공식 디지털 서명 무료 가상 오디오 드라이버 **[VB-CABLE](https://vb-audio.com/Cable/)** 을 1회 설치합니다.
-2. [Releases](https://github.com/M1NUT3M4N/peltor-comtac-vi/releases)에서 `Peltor_ComTac_VI_v0.13.exe`를 다운로드해 실행합니다.
+2. [Releases](https://github.com/M1NUT3M4N/peltor-comtac-vi/releases)에서 `Peltor_ComTac_VI_v0.14.exe`를 다운로드해 실행합니다.
 3. 앱의 `출력 설정` 옆 **볼륨믹서 아이콘**을 눌러 Windows 볼륨믹서를 엽니다.
 4. 소리를 제한할 게임(앱)의 출력 장치를 **`CABLE Input(VB-Audio Virtual Cable)`** 으로 지정합니다 (입력 장치는 기본값 유지).
 5. 그래프에서 노란 선(`상한`)과 하늘 선(`증폭`)을 드래그하거나 마우스 휠로 원하는 dB에 맞춥니다.
@@ -56,7 +54,7 @@ python -m venv .venv
 .\.venv\Scripts\pip install pyinstaller
 .\build_exe.bat
 ```
-빌드가 완료되면 `dist\Peltor_ComTac_VI_v0.13.exe`가 생성됩니다.
+빌드가 완료되면 `dist\Peltor_ComTac_VI_v0.14.exe`가 생성됩니다.
 
 ## 프로젝트 구조
 
@@ -67,12 +65,12 @@ python -m venv .venv
 ├── device_router.py             # Windows Core Audio 장치 감지 및 볼륨 조회
 ├── dsp_limiter.py               # 브릭월 + 피크 업워드 증폭 + C-SIMD FIR 이명 노치 + 적응형 링버퍼
 ├── ui/
-│   ├── main_window.py           # 메인 PySide6 윈도우
+│   ├── main_window.py           # 메인 PySide6 윈도우 (3트랙 튜닝 + 수동 버퍼 스캔)
 │   ├── graph_widget.py          # 초저부하 15 FPS dB 오실로스코프 및 상한/증폭 드래그 위젯
 │   ├── icons.py                 # 벡터 SVG 아이콘 렌더러
 │   └── styles.py                # QSS 다크 아키텍처 테마
 ├── assets/                      # 앱 아이콘 및 Pretendard 폰트
-├── Peltor_ComTac_VI_v0.13.spec  # PyInstaller 단일 EXE 빌드 스펙
+├── Peltor_ComTac_VI_v0.14.spec  # PyInstaller 단일 EXE 빌드 스펙
 ├── build_exe.bat                # EXE 빌드 스크립트
 └── requirements.txt
 ```

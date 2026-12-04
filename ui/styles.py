@@ -1,4 +1,4 @@
-"""Flat architectural pro-audio QSS theme for Peltor ComTac VI v0.13.
+"""Flat architectural pro-audio QSS theme for Peltor ComTac VI v0.14.
 
 Design rules:
 - Pretendard typography throughout
@@ -184,6 +184,48 @@ QPushButton#BannerActionBtn {
 
 QPushButton#BannerActionBtn:hover {
     background-color: #3d311f;
+}
+
+QPushButton#SmallBtn {
+    background-color: #1a201b;
+    color: #cfd5cb;
+    border: 1px solid #2e372f;
+    border-radius: 2px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 500;
+}
+
+QPushButton#SmallBtn:hover {
+    background-color: #232b24;
+    border-color: #4c5a4d;
+}
+
+QPushButton#SmallBtn:disabled {
+    color: #626b60;
+    background-color: #151916;
+    border-color: #242b25;
+}
+
+QPushButton#ApplyBtn {
+    background-color: #2d2417;
+    color: #f0dfb8;
+    border: 1px solid #b5925b;
+    border-radius: 2px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QPushButton#ApplyBtn:hover {
+    background-color: #3b2f1e;
+    border-color: #d8b272;
+}
+
+QPushButton#ApplyBtn:disabled {
+    background-color: #151916;
+    color: #5b6359;
+    border-color: #242b25;
 }
 
 QSlider::groove:horizontal {

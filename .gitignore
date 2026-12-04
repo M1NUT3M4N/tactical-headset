@@ -15,7 +15,7 @@ dist_release/
 comtac_vi_settings.json
 settings.json
 
-# Legacy spec files (keep current Peltor_ComTac_VI_v0.13.spec)
+# Legacy spec files (keep current Peltor_ComTac_VI_v0.14.spec)
 Peltor_ComTac_VI.spec
 Peltor_ComTac_VI_v0.2.spec
 Peltor_ComTac_VI_v0.3.spec
@@ -23,3 +23,4 @@ Peltor_ComTac_VI_v0.4.spec
 Peltor_ComTac_VI_v0.5.spec
 Peltor_ComTac_VI_v0.6.spec
 Peltor_ComTac_VI_v0.7.spec
+Peltor_ComTac_VI_v0.13.spec

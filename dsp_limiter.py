@@ -753,7 +753,17 @@ class LimiterEngine:
         self._settings_lock = threading.Lock()
         self._settings: LimiterSettings = replace(initial_settings).clamped()
         self._retry_event = threading.Event()
+        self._reopen_streams_event = threading.Event()
         self._wakeup_event = threading.Event()
+
+        # Manual on-demand buffer jitter scan state (zero overhead when inactive)
+        self._scan_active: bool = False
+        self._scan_in_last_t: float = 0.0
+        self._scan_out_last_t: float = 0.0
+        self._scan_max_jitter_ms: float = 0.0
+        self._scan_start_underflows: int = 0
+        self._scan_start_overflows: int = 0
+        self._active_buffer_ms: int = int(self._settings.buffer_ms)
 
         self._telemetry_lock = threading.Lock()
         self._telemetry = TelemetrySnapshot(
@@ -800,6 +810,7 @@ class LimiterEngine:
             return
         self._stop_event.set()
         self._retry_event.set()
+        self._reopen_streams_event.set()
         self._wakeup_event.set()
         if self._monitor_thread is not None and self._monitor_thread.is_alive():
             self._monitor_thread.join(timeout=2.5)
@@ -809,6 +820,39 @@ class LimiterEngine:
             self._settings = replace(new_settings).clamped()
             self._graph_active = bool(self._settings.graph_enabled)
         self._wakeup_event.set()
+
+    def apply_buffer_ms(self, buffer_ms: int) -> None:
+        snapped = max(20, min(100, int(round(float(buffer_ms) / 5.0) * 5)))
+        with self._settings_lock:
+            self._settings.buffer_ms = snapped
+        if snapped != self._active_buffer_ms or not self._dsp_ready:
+            self._reopen_streams_event.set()
+            self._wakeup_event.set()
+
+    def start_buffer_scan(self) -> None:
+        """Start manual callback-jitter measurement (zero background work when not scanning)."""
+        self._scan_in_last_t = 0.0
+        self._scan_out_last_t = 0.0
+        self._scan_max_jitter_ms = 0.0
+        self._scan_start_underflows = self._ring.underflows if self._ring is not None else 0
+        self._scan_start_overflows = self._ring.overflows if self._ring is not None else 0
+        self._scan_active = True
+
+    def finish_buffer_scan(self) -> Tuple[int, float]:
+        """Stop manual scan and return (recommended_buffer_ms, measured_max_jitter_ms)."""
+        self._scan_active = False
+        jitter = self._scan_max_jitter_ms
+        uf_delta = (self._ring.underflows - self._scan_start_underflows) if self._ring is not None else 0
+        of_delta = (self._ring.overflows - self._scan_start_overflows) if self._ring is not None else 0
+
+        raw_rec = 20.0 + jitter * 1.8
+        if uf_delta > 0:
+            raw_rec = max(raw_rec + uf_delta * 12.0, 55.0)
+        if of_delta > 0:
+            raw_rec += 10.0
+
+        rec_ms = max(20, min(100, int(round(raw_rec / 5.0) * 5)))
+        return (rec_ms, jitter)
 
     def set_graph_active(self, active: bool) -> None:
         self._graph_active = bool(active)
@@ -837,6 +881,16 @@ class LimiterEngine:
         if self._dsp is None or self._ring is None:
             return
 
+        if self._scan_active:
+            now = time.perf_counter()
+            if self._scan_in_last_t > 0.0:
+                expected_ms = frames * 1000.0 / self._dsp.sample_rate
+                gap_ms = (now - self._scan_in_last_t) * 1000.0
+                jit = abs(gap_ms - expected_ms)
+                if jit > self._scan_max_jitter_ms:
+                    self._scan_max_jitter_ms = jit
+            self._scan_in_last_t = now
+
         with self._settings_lock:
             cfg = self._settings
 
@@ -861,6 +915,15 @@ class LimiterEngine:
         if self._ring is None:
             outdata.fill(0.0)
             return
+        if self._scan_active and self._dsp is not None:
+            now = time.perf_counter()
+            if self._scan_out_last_t > 0.0:
+                expected_ms = frames * 1000.0 / self._dsp.sample_rate
+                gap_ms = (now - self._scan_out_last_t) * 1000.0
+                jit = abs(gap_ms - expected_ms)
+                if jit > self._scan_max_jitter_ms:
+                    self._scan_max_jitter_ms = jit
+            self._scan_out_last_t = now
         self._ring.read_into(outdata)
 
     def _open_dsp_streams(self) -> bool:
@@ -881,21 +944,25 @@ class LimiterEngine:
         rates_to_try = [sr] + [r for r in (48000, 44100) if r != sr]
         last_err: Optional[Exception] = None
 
+        with self._settings_lock:
+            buf_ms = int(self._settings.buffer_ms)
+        wasapi_lat = max(0.012, min(0.045, (buf_ms * 0.6) / 1000.0))
+        ring_cap = max(220.0, float(buf_ms) * 4.5)
+
         for rate in rates_to_try:
             in_stream = None
             out_stream = None
             try:
                 self._dsp = BrickwallDspProcessor(sample_rate=rate, lookahead_ms=LOOKAHEAD_MS)
-                self._ring = AudioRingBuffer(sample_rate=rate, capacity_ms=220.0, target_cushion_ms=40.0)
+                self._ring = AudioRingBuffer(sample_rate=rate, capacity_ms=ring_cap, target_cushion_ms=float(buf_ms))
 
-                # 25ms WASAPI hardware headroom prevents dropouts on CPU-saturated / lower-spec PCs
                 in_stream = sd.InputStream(
                     device=in_idx,
                     samplerate=rate,
                     blocksize=0,
                     channels=2,
                     dtype="float32",
-                    latency=0.025,
+                    latency=wasapi_lat,
                     extra_settings=wasapi_extra,
                     callback=self._input_callback,
                 )
@@ -905,7 +972,7 @@ class LimiterEngine:
                     blocksize=0,
                     channels=2,
                     dtype="float32",
-                    latency=0.025,
+                    latency=wasapi_lat,
                     extra_settings=wasapi_extra,
                     callback=self._output_callback,
                 )
@@ -913,6 +980,7 @@ class LimiterEngine:
                 out_stream.start()
                 self._in_stream = in_stream
                 self._out_stream = out_stream
+                self._active_buffer_ms = buf_ms
                 self._dsp_ready = True
                 self._error_reason = ""
                 return True
@@ -985,7 +1053,12 @@ class LimiterEngine:
 
                 if self._retry_event.is_set():
                     self._retry_event.clear()
+                    self._reopen_streams_event.clear()
                     self._initialize_audio_pipeline(reinit_portaudio=True)
+                elif self._reopen_streams_event.is_set():
+                    self._reopen_streams_event.clear()
+                    if self._vbc_ep is not None and self._real_ep is not None:
+                        self._open_dsp_streams()
 
                 if now - last_vol_poll >= VOL_POLL_SEC:
                     last_vol_poll = now

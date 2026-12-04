@@ -1,4 +1,4 @@
-"""Main PySide6 window for Peltor ComTac VI v0.13 (Low-Spec Optimized + Built-in Tinnitus Guard)."""
+"""Main PySide6 window for Peltor ComTac VI v0.14 (Manual Buffer Scan + 3-Track Tuning)."""
 
 from __future__ import annotations
 
@@ -140,9 +140,9 @@ class ElidedLabel(QLabel):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Peltor ComTac VI v0.13")
-        self.setMinimumSize(620, 380)
-        self.resize(780, 455)
+        self.setWindowTitle("Peltor ComTac VI v0.14")
+        self.setMinimumSize(620, 415)
+        self.resize(780, 490)
 
         chevron_path = (ASSETS_DIR / "chevron_down.svg").as_posix()
         self.setStyleSheet(APP_STYLESHEET.replace("__CHEVRON_DOWN_SVG__", chevron_path))
@@ -153,6 +153,8 @@ class MainWindow(QMainWindow):
         self._updating_ui = False
         self._status_state: str = "idle"
         self._tick_counter: int = 0
+        self._applied_buffer_ms: int = int(self._settings.buffer_ms)
+        self._scan_in_progress: bool = False
 
         self._col_status_idle = "color: #8f9a8c; font-weight: 500; background: transparent;"
         self._col_status_lim = "color: #e26d5a; font-weight: 600; background: transparent;"
@@ -179,6 +181,12 @@ class MainWindow(QMainWindow):
         self._ui_timer = QTimer(self)
         self._ui_timer.setInterval(66)
         self._ui_timer.timeout.connect(self._on_telemetry_tick)
+
+        # Manual one-shot buffer jitter scan timer (2.5s)
+        self._scan_timer = QTimer(self)
+        self._scan_timer.setSingleShot(True)
+        self._scan_timer.setInterval(2500)
+        self._scan_timer.timeout.connect(self._on_buffer_scan_finished)
 
         self._build_ui()
         self._sync_ui_from_settings()
@@ -229,7 +237,7 @@ class MainWindow(QMainWindow):
         title_top.setSpacing(7)
         lbl_title = QLabel("PELTOR ComTac VI")
         lbl_title.setObjectName("TitleLabel")
-        lbl_ver = QLabel("v0.13")
+        lbl_ver = QLabel("v0.14")
         lbl_ver.setObjectName("VersionLabel")
         title_top.addWidget(lbl_title)
         title_top.addWidget(lbl_ver, alignment=Qt.AlignBottom)
@@ -389,12 +397,13 @@ class MainWindow(QMainWindow):
         root.addLayout(mode_row)
         root.addWidget(_make_divider())
 
-        # 4. Fine Limiter Tuning Section (flat, zero card box)
+        # 4. Fine Limiter Tuning Section (3 tracks, flat, zero card box)
         dyn_sec = QVBoxLayout()
         dyn_sec.setSpacing(6)
 
         lbl_dyn = QLabel("세부 리미터 튜닝")
         lbl_dyn.setObjectName("SectionTitle")
+        lbl_dyn.setToolTip("리미터 반응 속도와 오디오 버퍼 안정성을 환경에 맞게 조절합니다.")
         lbl_dyn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         dyn_sec.addWidget(lbl_dyn)
 
@@ -403,7 +412,7 @@ class MainWindow(QMainWindow):
             "복구 시간 (Recovery)",
             50,
             1000,
-            "큰 소리가 멈춘 뒤 원래 작은 소리(발소리) 볼륨으로 자연스럽게 돌아오는 시간",
+            "큰 소리 후 원래 음량으로 돌아오는 시간 (낮출수록 빠르게 복구, 너무 낮으면 음량 출렁임)",
             self._on_dyn_changed,
         )
         _, self.slider_ratio, self.lbl_ratio = self._add_tune_row(
@@ -411,8 +420,13 @@ class MainWindow(QMainWindow):
             "압축 비율 (Ratio)",
             2,
             50,
-            "상한선을 넘은 소리를 얼마나 강하게 누를지",
+            "상한을 넘긴 소리를 누르는 강도 (낮출수록 자연스럽지만 상한 초과 소리가 일부 통과)",
             self._on_dyn_changed,
+        )
+        self._add_buffer_row(
+            dyn_sec,
+            "오디오 버퍼 (Buffer)",
+            "소리 끊김을 막는 임시 저장 여유 (낮출수록 지연 감소, 너무 낮으면 소리 깨짐 증가)",
         )
 
         root.addLayout(dyn_sec)
@@ -478,6 +492,83 @@ class MainWindow(QMainWindow):
         parent_layout.addWidget(row_widget)
         return row_widget, slider, val_lbl
 
+    def _add_buffer_row(
+        self,
+        parent_layout: QVBoxLayout,
+        label: str,
+        meaning_tooltip: str,
+    ) -> None:
+        row_widget = QWidget()
+        row_widget.setObjectName("TuneRow")
+        row_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        row_widget.setToolTip(meaning_tooltip)
+
+        row_lay = QHBoxLayout(row_widget)
+        row_lay.setContentsMargins(4, 3, 4, 3)
+        row_lay.setSpacing(10)
+
+        lbl = QLabel(label)
+        lbl.setMinimumWidth(156)
+        lbl.setMinimumHeight(20)
+        lbl.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        lbl.setToolTip(meaning_tooltip)
+        lbl.setStyleSheet("color: #cfd5cb; font-weight: 500; background: transparent;")
+
+        self.btn_buf_scan = QPushButton("스캔")
+        self.btn_buf_scan.setObjectName("SmallBtn")
+        self.btn_buf_scan.setFixedHeight(24)
+        self.btn_buf_scan.setMinimumWidth(48)
+        self.btn_buf_scan.setCursor(Qt.PointingHandCursor)
+        self.btn_buf_scan.setToolTip("2.5초간 현재 PC 오디오 지터를 측정해 권장 버퍼를 계산합니다.")
+        self.btn_buf_scan.clicked.connect(self._on_start_buffer_scan)
+
+        self.lbl_buf_rec = QLabel("권장 -- ms")
+        self.lbl_buf_rec.setMinimumWidth(72)
+        self.lbl_buf_rec.setMinimumHeight(20)
+        self.lbl_buf_rec.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        self.lbl_buf_rec.setAlignment(Qt.AlignCenter)
+        self.lbl_buf_rec.setToolTip(meaning_tooltip)
+        self.lbl_buf_rec.setStyleSheet(
+            'color: #7b8678; font-family: Consolas, "Pretendard", monospace; font-size: 11px; background: transparent;'
+        )
+
+        self.slider_buffer = QSlider(Qt.Horizontal)
+        self.slider_buffer.setObjectName("FineSlider")
+        self.slider_buffer.setRange(4, 20)  # 20 .. 100 ms in 5 ms steps
+        self.slider_buffer.setMinimumHeight(20)
+        self.slider_buffer.setToolTip(meaning_tooltip)
+        self.slider_buffer.valueChanged.connect(self._on_buffer_slider_changed)
+        self.slider_buffer.installEventFilter(self)
+
+        self.btn_buf_apply = QPushButton("적용")
+        self.btn_buf_apply.setObjectName("ApplyBtn")
+        self.btn_buf_apply.setFixedHeight(24)
+        self.btn_buf_apply.setMinimumWidth(48)
+        self.btn_buf_apply.setEnabled(False)
+        self.btn_buf_apply.setCursor(Qt.PointingHandCursor)
+        self.btn_buf_apply.setToolTip("선택한 버퍼 수치를 오디오 스트림에 즉시 적용합니다.")
+        self.btn_buf_apply.clicked.connect(self._on_apply_buffer)
+
+        self.lbl_buffer = QLabel("")
+        self.lbl_buffer.setMinimumWidth(76)
+        self.lbl_buffer.setMinimumHeight(20)
+        self.lbl_buffer.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        self.lbl_buffer.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_buffer.setToolTip(meaning_tooltip)
+        self.lbl_buffer.setStyleSheet(
+            'color: #d8b272; font-family: Consolas, "Pretendard", monospace; font-weight: 600; background: transparent;'
+        )
+
+        row_lay.addWidget(lbl)
+        row_lay.addSpacing(4)
+        row_lay.addWidget(self.btn_buf_scan)
+        row_lay.addWidget(self.lbl_buf_rec)
+        row_lay.addWidget(self.slider_buffer, stretch=1)
+        row_lay.addWidget(self.btn_buf_apply)
+        row_lay.addWidget(self.lbl_buffer)
+
+        parent_layout.addWidget(row_widget)
+
     # ------------------------------------------------------------------
     # State <-> UI Sync
     # ------------------------------------------------------------------
@@ -498,6 +589,9 @@ class MainWindow(QMainWindow):
         self.graph_widget.set_limiter_active(s.enabled)
         self.slider_recovery.setValue(int(round(s.recovery_ms)))
         self.slider_ratio.setValue(50 if s.ratio >= 50 else int(round(s.ratio)))
+        self.slider_buffer.setValue(max(4, min(20, int(round(s.buffer_ms / 5.0)))))
+        self._applied_buffer_ms = int(s.buffer_ms)
+        self.btn_buf_apply.setEnabled(False)
         self._update_dyn_labels()
 
         self.btn_graph.setChecked(s.graph_enabled)
@@ -515,6 +609,7 @@ class MainWindow(QMainWindow):
         s = self._settings
         self.lbl_recovery.setText(f"{s.recovery_ms:.0f} ms")
         self.lbl_ratio.setText("∞ : 1" if s.ratio >= 50 else f"{s.ratio:.0f} : 1")
+        self.lbl_buffer.setText(f"{self.slider_buffer.value() * 5} ms")
 
     def _push_settings(self) -> None:
         self._settings.clamped()
@@ -630,6 +725,49 @@ class MainWindow(QMainWindow):
         self._update_dyn_labels()
         self._push_settings()
 
+    def _on_buffer_slider_changed(self) -> None:
+        if self._updating_ui:
+            return
+        sel_ms = self.slider_buffer.value() * 5
+        self.lbl_buffer.setText(f"{sel_ms} ms")
+        self.btn_buf_apply.setEnabled(sel_ms != self._applied_buffer_ms)
+
+    def _on_start_buffer_scan(self) -> None:
+        if self._scan_in_progress:
+            return
+        self._scan_in_progress = True
+        self.btn_buf_scan.setEnabled(False)
+        self.btn_buf_scan.setText("측정 중")
+        self.lbl_buf_rec.setText("측정 중")
+        self.lbl_buf_rec.setStyleSheet(
+            'color: #d8b272; font-family: Consolas, "Pretendard", monospace; font-size: 11px; font-weight: 600; background: transparent;'
+        )
+        self._engine.start_buffer_scan()
+        self._scan_timer.start()
+
+    def _on_buffer_scan_finished(self) -> None:
+        self._scan_in_progress = False
+        rec_ms, jitter_ms = self._engine.finish_buffer_scan()
+        self.btn_buf_scan.setEnabled(True)
+        self.btn_buf_scan.setText("스캔")
+        self.lbl_buf_rec.setText(f"권장 {rec_ms} ms")
+        self.lbl_buf_rec.setToolTip(f"측정된 최대 오디오 지터: {jitter_ms:.1f} ms")
+        self.lbl_buf_rec.setStyleSheet(
+            'color: #5ab8c9; font-family: Consolas, "Pretendard", monospace; font-size: 11px; font-weight: 600; background: transparent;'
+        )
+        self.slider_buffer.setValue(max(4, min(20, int(round(rec_ms / 5.0)))))
+        self.lbl_buffer.setText(f"{rec_ms} ms")
+        self.btn_buf_apply.setEnabled(rec_ms != self._applied_buffer_ms)
+
+    def _on_apply_buffer(self) -> None:
+        sel_ms = self.slider_buffer.value() * 5
+        self._settings.buffer_ms = sel_ms
+        self._applied_buffer_ms = sel_ms
+        self.lbl_buffer.setText(f"{sel_ms} ms")
+        self.btn_buf_apply.setEnabled(False)
+        self._engine.apply_buffer_ms(sel_ms)
+        self._save_timer.start()
+
     def _on_pin_toggled(self, checked: bool) -> None:
         if self._updating_ui:
             return
@@ -692,6 +830,7 @@ class MainWindow(QMainWindow):
 
     def _cleanup(self) -> None:
         self._ui_timer.stop()
+        self._scan_timer.stop()
         self._save_timer.stop()
         self._persist_settings()
         self._engine.stop()
