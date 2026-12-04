@@ -1,10 +1,10 @@
-# 텍티컬 헤드셋 (v0.15)
+# Tactical Headset (v0.14)
 
 **Active Hearing Defender for Windows**
 
 실시간 **5ms 선행예측(Lookahead) 마스터링 브릭월 리미터**, **피크 엔벨로프 작은 소리 증폭(Upward Compression)**, **내장형 고주파 이명(삐 소리) 자동 노치 억제**, **수동 오디오 버퍼 스캔 및 맞춤 적용**을 하나로 통합한 Windows용 데시벨 보호 유틸리티입니다.
 
-![텍티컬 헤드셋 v0.15 Preview](docs/preview.png)
+![Tactical Headset v0.14 Preview](docs/preview.png)
 
 ## 주요 기능
 
@@ -26,7 +26,7 @@
 ## 사용 방법
 
 1. 공식 디지털 서명 무료 가상 오디오 드라이버 **[VB-CABLE](https://vb-audio.com/Cable/)** 을 1회 설치합니다 (64비트 Windows는 `VBCABLE_Setup_x64.exe`를 관리자 권한으로 실행 후 재부팅).
-2. [Releases](https://github.com/M1NUT3M4N/tactical-headset/releases)에서 `Tactical_Headset_v0.15.exe`를 다운로드해 실행합니다.
+2. [Releases](https://github.com/M1NUT3M4N/tactical-headset/releases)에서 `Tactical_Headset_v0.14.exe`를 다운로드해 실행합니다.
 3. 앱의 `출력 설정` 옆 **볼륨믹서 아이콘**을 눌러 Windows 볼륨믹서를 엽니다.
 4. 소리를 제한할 앱의 출력 장치를 **`CABLE Input(VB-Audio Virtual Cable)`** 으로 지정합니다 (입력 장치는 기본값 유지).
 5. 그래프에서 노란 선(`상한`)과 하늘 선(`증폭`)을 드래그하거나 마우스 휠로 원하는 dB에 맞춥니다.
@@ -54,7 +54,7 @@ python -m venv .venv
 .\.venv\Scripts\pip install pyinstaller
 .\build_exe.bat
 ```
-빌드가 완료되면 `dist\Tactical_Headset_v0.15.exe`가 생성됩니다.
+빌드가 완료되면 `dist\Tactical_Headset_v0.14.exe`가 생성됩니다.
 
 ## 프로젝트 구조
 
@@ -70,7 +70,7 @@ python -m venv .venv
 │   ├── icons.py                 # 벡터 SVG 아이콘 렌더러
 │   └── styles.py                # QSS 다크 아키텍처 테마
 ├── assets/                      # 앱 아이콘 및 Pretendard 폰트
-├── Tactical_Headset_v0.15.spec  # PyInstaller 단일 EXE 빌드 스펙
+├── Tactical_Headset_v0.14.spec  # PyInstaller 단일 EXE 빌드 스펙
 ├── build_exe.bat                # EXE 빌드 스크립트
 └── requirements.txt
 ```

@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Lean PyInstaller onefile spec for 텍티컬 헤드셋 (Tactical Headset) v0.15."""
+"""Lean PyInstaller onefile spec for Tactical Headset v0.14."""
 
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
@@ -136,7 +136,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='Tactical_Headset_v0.15',
+    name='Tactical_Headset_v0.14',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

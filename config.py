@@ -1,4 +1,4 @@
-"""Configuration persistence for 텍티컬 헤드셋 (Tactical Headset) Brickwall Limiter."""
+"""Configuration persistence for Tactical Headset Brickwall Limiter."""
 
 from __future__ import annotations
 

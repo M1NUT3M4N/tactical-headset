@@ -1,4 +1,4 @@
-"""Main PySide6 window for 텍티컬 헤드셋 (Tactical Headset) v0.15."""
+"""Main PySide6 window for Tactical Headset v0.14."""
 
 from __future__ import annotations
 
@@ -140,7 +140,7 @@ class ElidedLabel(QLabel):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("텍티컬 헤드셋 v0.15")
+        self.setWindowTitle("Tactical Headset v0.14")
         self.setMinimumSize(620, 415)
         self.resize(780, 490)
 
@@ -235,9 +235,9 @@ class MainWindow(QMainWindow):
         title_col.setSpacing(1)
         title_top = QHBoxLayout()
         title_top.setSpacing(7)
-        lbl_title = QLabel("텍티컬 헤드셋")
+        lbl_title = QLabel("TACTICAL HEADSET")
         lbl_title.setObjectName("TitleLabel")
-        lbl_ver = QLabel("v0.15")
+        lbl_ver = QLabel("v0.14")
         lbl_ver.setObjectName("VersionLabel")
         title_top.addWidget(lbl_title)
         title_top.addWidget(lbl_ver, alignment=Qt.AlignBottom)
