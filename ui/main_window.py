@@ -1,0 +1,681 @@
+"""Main PySide6 window for Peltor ComTac VI v0.5 (Brickwall Limiter + Quiet-Sound Boost)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import webbrowser
+
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
+from PySide6.QtGui import QCloseEvent, QFontDatabase, QIcon, QPixmap
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSlider,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
+
+from config import LimiterSettings, load_settings, save_settings
+from dsp_limiter import LimiterEngine
+from ui.graph_widget import DecibelGraphWidget
+from ui.icons import render_svg_icon, render_svg_pixmap
+from ui.styles import APP_STYLESHEET
+
+
+def _get_resource_root() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent.parent
+
+
+ASSETS_DIR = _get_resource_root() / "assets"
+FONTS_DIR = ASSETS_DIR / "fonts"
+ICON_ICO_PATH = ASSETS_DIR / "peltor_comtac_vi.ico"
+ICON_PNG_PATH = ASSETS_DIR / "peltor_comtac_vi.png"
+
+
+def load_bundled_fonts() -> None:
+    """Register bundled Pretendard static weights with Qt's font database."""
+    if not FONTS_DIR.exists():
+        return
+    for name in (
+        "Pretendard-Regular.ttf",
+        "Pretendard-Medium.ttf",
+        "Pretendard-SemiBold.ttf",
+        "Pretendard-Bold.ttf",
+    ):
+        fp = FONTS_DIR / name
+        if fp.exists():
+            QFontDatabase.addApplicationFont(str(fp))
+
+
+def load_headset_icon() -> QIcon:
+    if ICON_ICO_PATH.exists():
+        return QIcon(str(ICON_ICO_PATH))
+    if ICON_PNG_PATH.exists():
+        return QIcon(str(ICON_PNG_PATH))
+    return QIcon()
+
+
+def _make_divider() -> QFrame:
+    line = QFrame()
+    line.setObjectName("Divider")
+    line.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    return line
+
+
+class ElidedLabel(QLabel):
+    """Single-line QLabel that elides overflowing text cleanly and skips redundant layout work."""
+
+    def __init__(
+        self,
+        text: str = "",
+        parent: QWidget | None = None,
+        *,
+        shrinkable: bool = False,
+        min_width: int = 40,
+    ) -> None:
+        super().__init__(text, parent)
+        self._full_text = text
+        self._shrinkable = shrinkable
+        self._min_width = min_width
+        if shrinkable:
+            self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        else:
+            self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        if text == self._full_text:
+            return
+        self._full_text = text
+        self._update_elided()
+        if self._shrinkable:
+            self.updateGeometry()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_elided()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        base = super().sizeHint()
+        fm = self.fontMetrics()
+        h = max(base.height(), fm.height() + 4)
+        if self._shrinkable:
+            pad_w = self.width() - self.contentsRect().width() if self.width() > 0 else 8
+            raw_w = max(fm.horizontalAdvance(self._full_text), fm.boundingRect(self._full_text).width())
+            text_w = raw_w + max(0, pad_w) + 10
+            max_w = self.maximumWidth()
+            if max_w < 16777215:
+                text_w = min(text_w, max_w)
+            return QSize(max(self._min_width, text_w), h)
+        return QSize(base.width(), h)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        base = super().minimumSizeHint()
+        h = max(base.height(), self.fontMetrics().height() + 4)
+        return QSize(min(self._min_width, base.width()) if self._shrinkable else self._min_width, h)
+
+    def _update_elided(self) -> None:
+        avail = self.contentsRect().width()
+        if avail <= 0:
+            elided = self._full_text
+        else:
+            elided = self.fontMetrics().elidedText(self._full_text, Qt.ElideRight, avail)
+        if elided != super().text():
+            super().setText(elided)
+        if elided != self._full_text:
+            self.setToolTip(self._full_text)
+        elif self.toolTip() == self._full_text:
+            self.setToolTip("")
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Peltor ComTac VI v0.5")
+        self.setMinimumSize(620, 380)
+        self.resize(780, 455)
+
+        chevron_path = (ASSETS_DIR / "chevron_down.svg").as_posix()
+        self.setStyleSheet(APP_STYLESHEET.replace("__CHEVRON_DOWN_SVG__", chevron_path))
+        self.setWindowIcon(load_headset_icon())
+
+        self._settings: LimiterSettings = load_settings()
+        self._engine = LimiterEngine(self._settings)
+        self._updating_ui = False
+        self._last_limiting_prop: bool = False
+        self._last_boosting_prop: bool = False
+
+        # Pre-rendered vector SVG icons
+        self._ico_power_on = render_svg_icon("power", "#9be390", 15)
+        self._ico_power_off = render_svg_icon("power", "#f2a99d", 15)
+        self._ico_pin_off = render_svg_icon("pin", "#9fa89c", 14)
+        self._ico_pin_on = render_svg_icon("pin", "#d8b272", 14)
+        self._ico_wave_on = render_svg_icon("wave", "#d8b272", 15)
+        self._ico_wave_off = render_svg_icon("wave_off", "#859082", 15)
+        self._ico_refresh = render_svg_icon("refresh", "#c5cdc2", 14)
+        self._ico_sliders = render_svg_icon("sliders", "#c5cdc2", 14)
+        self._ico_help = render_svg_icon("help", "#95a092", 15)
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(350)
+        self._save_timer.timeout.connect(self._persist_settings)
+
+        # 30 FPS telemetry timer (completely stopped when user turns off the graph)
+        self._ui_timer = QTimer(self)
+        self._ui_timer.setInterval(33)
+        self._ui_timer.timeout.connect(self._on_telemetry_tick)
+
+        self._build_ui()
+        self._sync_ui_from_settings()
+        self._apply_graph_mode(self._settings.graph_enabled)
+        self._apply_always_on_top(self._settings.always_on_top)
+        self._engine.start()
+
+        # One-shot status sync after DSP init so headset name & driver banner update even if graph starts OFF
+        QTimer.singleShot(500, self._sync_static_status_once)
+        QTimer.singleShot(1400, self._sync_static_status_once)
+
+    # ------------------------------------------------------------------
+    # Flat Architectural Layout (Zero Nested Cards, Hairline Dividers)
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        self._scroll_area = QScrollArea(self)
+        self._scroll_area.setObjectName("MainScroll")
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setCentralWidget(self._scroll_area)
+
+        central = QWidget()
+        self._scroll_area.setWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(14)
+
+        # 1. Flat Header Row
+        h_lay = QHBoxLayout()
+        h_lay.setContentsMargins(0, 0, 0, 0)
+        h_lay.setSpacing(10)
+
+        if ICON_PNG_PATH.exists():
+            lbl_icon = QLabel()
+            lbl_icon.setStyleSheet("background: transparent;")
+            pm = QPixmap(str(ICON_PNG_PATH)).scaled(
+                34, 34, Qt.KeepAspectRatio, Qt.SmoothTransformation
+            )
+            lbl_icon.setPixmap(pm)
+            lbl_icon.setFixedSize(34, 34)
+            h_lay.addWidget(lbl_icon)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        title_top = QHBoxLayout()
+        title_top.setSpacing(7)
+        lbl_title = QLabel("PELTOR ComTac VI")
+        lbl_title.setObjectName("TitleLabel")
+        lbl_ver = QLabel("v0.5")
+        lbl_ver.setObjectName("VersionLabel")
+        title_top.addWidget(lbl_title)
+        title_top.addWidget(lbl_ver, alignment=Qt.AlignBottom)
+        title_top.addStretch(1)
+
+        lbl_sub = QLabel("Active Hearing Defender")
+        lbl_sub.setObjectName("SubtitleLabel")
+        title_col.addLayout(title_top)
+        title_col.addWidget(lbl_sub)
+        h_lay.addLayout(title_col)
+
+        h_lay.addStretch(1)
+
+        # Flat SVG Headset + Device Name (zero pill border)
+        dev_row = QHBoxLayout()
+        dev_row.setSpacing(6)
+        lbl_dev_ico = QLabel()
+        lbl_dev_ico.setStyleSheet("background: transparent;")
+        lbl_dev_ico.setPixmap(render_svg_pixmap("headset", "#9fa89c", 15))
+        lbl_dev_ico.setFixedSize(16, 16)
+        self.lbl_device_badge = ElidedLabel("감지 중", shrinkable=True, min_width=64)
+        self.lbl_device_badge.setObjectName("DeviceText")
+        self.lbl_device_badge.setMaximumWidth(340)
+        dev_row.addWidget(lbl_dev_ico)
+        dev_row.addWidget(self.lbl_device_badge)
+        h_lay.addLayout(dev_row)
+
+        h_lay.addSpacing(8)
+
+        self.btn_graph = QPushButton("")
+        self.btn_graph.setObjectName("IconBtn")
+        self.btn_graph.setFixedSize(28, 28)
+        self.btn_graph.setIcon(self._ico_wave_on)
+        self.btn_graph.setIconSize(QSize(15, 15))
+        self.btn_graph.setToolTip("실시간 그래프 끄기 (게임 성능 최적화)")
+        self.btn_graph.setCheckable(True)
+        self.btn_graph.setCursor(Qt.PointingHandCursor)
+        self.btn_graph.toggled.connect(self._on_graph_toggled)
+        h_lay.addWidget(self.btn_graph)
+
+        self.btn_pin = QPushButton("")
+        self.btn_pin.setObjectName("IconBtn")
+        self.btn_pin.setFixedSize(28, 28)
+        self.btn_pin.setIcon(self._ico_pin_off)
+        self.btn_pin.setIconSize(QSize(14, 14))
+        self.btn_pin.setToolTip("항상 위 고정")
+        self.btn_pin.setCheckable(True)
+        self.btn_pin.setCursor(Qt.PointingHandCursor)
+        self.btn_pin.toggled.connect(self._on_pin_toggled)
+        h_lay.addWidget(self.btn_pin)
+
+        self.btn_power = QPushButton("")
+        self.btn_power.setObjectName("PowerBtn")
+        self.btn_power.setFixedSize(30, 28)
+        self.btn_power.setIcon(self._ico_power_on)
+        self.btn_power.setIconSize(QSize(15, 15))
+        self.btn_power.setToolTip("보호 켜짐 (클릭하여 바이패스)")
+        self.btn_power.setProperty("active", True)
+        self.btn_power.setCursor(Qt.PointingHandCursor)
+        self.btn_power.clicked.connect(self._on_toggle_power)
+        h_lay.addWidget(self.btn_power)
+
+        root.addLayout(h_lay)
+        root.addWidget(_make_divider())
+
+        # 1.5 Conditional VB-CABLE Setup Banner (hidden whenever VB-CABLE is installed)
+        self.banner_vbcable = QFrame()
+        self.banner_vbcable.setObjectName("MissingDriverBanner")
+        self.banner_vbcable.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        b_lay = QHBoxLayout(self.banner_vbcable)
+        b_lay.setContentsMargins(10, 7, 10, 7)
+        b_lay.setSpacing(8)
+
+        lbl_alert_ico = QLabel()
+        lbl_alert_ico.setStyleSheet("background: transparent;")
+        lbl_alert_ico.setPixmap(render_svg_pixmap("alert", "#d8b272", 15))
+        lbl_alert_ico.setFixedSize(16, 16)
+        b_lay.addWidget(lbl_alert_ico)
+
+        lbl_banner = ElidedLabel("브릭월 DSP 구동을 위해 공식 무료 드라이버(VB-CABLE) 1회 설치가 필요합니다.")
+        lbl_banner.setStyleSheet("color: #f0dfb8; font-weight: 500; background: transparent;")
+        b_lay.addWidget(lbl_banner, stretch=1)
+
+        btn_dl_vbc = QPushButton("VB-CABLE 공식 다운로드")
+        btn_dl_vbc.setObjectName("BannerActionBtn")
+        btn_dl_vbc.setCursor(Qt.PointingHandCursor)
+        btn_dl_vbc.clicked.connect(lambda: webbrowser.open("https://vb-audio.com/Cable/"))
+        b_lay.addWidget(btn_dl_vbc)
+
+        btn_retry_vbc = QPushButton("설치 후 다시 감지")
+        btn_retry_vbc.setObjectName("SmallBtn")
+        btn_retry_vbc.setIcon(self._ico_refresh)
+        btn_retry_vbc.setIconSize(QSize(12, 12))
+        btn_retry_vbc.setCursor(Qt.PointingHandCursor)
+        btn_retry_vbc.clicked.connect(self._on_retry_device_setup)
+        b_lay.addWidget(btn_retry_vbc)
+
+        self.banner_vbcable.setVisible(False)
+        root.addWidget(self.banner_vbcable)
+
+        # 2. Full-Width Oscilloscope Monitor (panel stays visible; waveform can be paused manually)
+        self.graph_widget = DecibelGraphWidget()
+        self.graph_widget.ceilingDragged.connect(self._on_ceiling_dragged)
+        self.graph_widget.floorDragged.connect(self._on_floor_dragged)
+        root.addWidget(self.graph_widget, stretch=2)
+
+        root.addWidget(_make_divider())
+
+        # 3. Manual Audio Output Row (zero auto-connect, pure Volume Mixer + '?' guide)
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(6)
+        lbl_m = QLabel("출력 설정")
+        lbl_m.setObjectName("SectionTitle")
+        lbl_m.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        mode_row.addWidget(lbl_m)
+
+        mode_row.addSpacing(4)
+
+        self.btn_open_mixer = QPushButton("")
+        self.btn_open_mixer.setObjectName("IconBtn")
+        self.btn_open_mixer.setFixedSize(28, 28)
+        self.btn_open_mixer.setIcon(self._ico_sliders)
+        self.btn_open_mixer.setIconSize(QSize(14, 14))
+        self.btn_open_mixer.setToolTip("Windows 볼륨믹서 열기")
+        self.btn_open_mixer.setCursor(Qt.PointingHandCursor)
+        self.btn_open_mixer.clicked.connect(self._open_windows_app_mixer)
+        mode_row.addWidget(self.btn_open_mixer)
+
+        guide_tooltip = (
+            "<b>수동 연결 안내</b><br>"
+            "1. 볼륨믹서 아이콘을 눌러 Windows 볼륨믹서를 여세요.<br>"
+            "2. 소리를 제한할 게임(앱)을 펼쳐 출력 장치를 "
+            "<b>CABLE Input(VB-Audio Virtual Cable)</b>으로 지정하세요.<br>"
+            "3. 입력 장치(마이크)는 기본값을 유지하고, 이 앱을 종료할 때는 "
+            "출력 장치를 <b>기본값</b>으로 되돌려주세요.<br><br>"
+            "<b>그래프 조작</b><br>"
+            "노란 선(상한)으로 총성 등 큰 소리를 차단하고, 하늘 선(증폭)을 위로 끌어올려 "
+            "발소리 같은 작은 소리를 증폭할 수 있습니다 (-60 dB로 내리면 증폭 꺼짐)."
+        )
+        self.btn_help = QPushButton("")
+        self.btn_help.setObjectName("HelpBtn")
+        self.btn_help.setFixedSize(26, 26)
+        self.btn_help.setIcon(self._ico_help)
+        self.btn_help.setIconSize(QSize(15, 15))
+        self.btn_help.setToolTip(guide_tooltip)
+        self.btn_help.setCursor(Qt.PointingHandCursor)
+        self.btn_help.clicked.connect(self._show_help_tooltip)
+        mode_row.addWidget(self.btn_help)
+
+        mode_row.addSpacing(8)
+        self.lbl_status_hint = ElidedLabel("보호 작동 중", min_width=120)
+        self.lbl_status_hint.setObjectName("StatusText")
+        self.lbl_status_hint.setProperty("limiting", False)
+        self.lbl_status_hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        mode_row.addWidget(self.lbl_status_hint, stretch=1)
+
+        root.addLayout(mode_row)
+        root.addWidget(_make_divider())
+
+        # 4. Fine Limiter Tuning Section (flat, zero card box)
+        dyn_sec = QVBoxLayout()
+        dyn_sec.setSpacing(6)
+
+        lbl_dyn = QLabel("세부 리미터 튜닝")
+        lbl_dyn.setObjectName("SectionTitle")
+        lbl_dyn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        dyn_sec.addWidget(lbl_dyn)
+
+        _, self.slider_recovery, self.lbl_recovery = self._add_tune_row(
+            dyn_sec,
+            "복구 시간 (Recovery)",
+            50,
+            1000,
+            "큰 소리가 멈춘 뒤 원래 작은 소리(발소리) 볼륨으로 자연스럽게 돌아오는 시간",
+            self._on_dyn_changed,
+        )
+        _, self.slider_ratio, self.lbl_ratio = self._add_tune_row(
+            dyn_sec,
+            "압축 비율 (Ratio)",
+            2,
+            50,
+            "상한선을 넘은 소리를 얼마나 강하게 누를지",
+            self._on_dyn_changed,
+        )
+
+        root.addLayout(dyn_sec)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if (
+            event.type() == QEvent.Wheel
+            and isinstance(watched, QSlider)
+            and self._scroll_area.verticalScrollBar().isVisible()
+            and not watched.hasFocus()
+        ):
+            event.ignore()
+            return True
+        return super().eventFilter(watched, event)
+
+    def _add_tune_row(
+        self,
+        parent_layout: QVBoxLayout,
+        label: str,
+        vmin: int,
+        vmax: int,
+        meaning_tooltip: str,
+        slot,
+    ):
+        row_widget = QWidget()
+        row_widget.setObjectName("TuneRow")
+        row_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        row_widget.setToolTip(meaning_tooltip)
+
+        row_lay = QHBoxLayout(row_widget)
+        row_lay.setContentsMargins(4, 3, 4, 3)
+        row_lay.setSpacing(14)
+
+        lbl = QLabel(label)
+        lbl.setMinimumWidth(156)
+        lbl.setMinimumHeight(20)
+        lbl.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        lbl.setToolTip(meaning_tooltip)
+        lbl.setStyleSheet("color: #cfd5cb; font-weight: 500; background: transparent;")
+
+        slider = QSlider(Qt.Horizontal)
+        slider.setObjectName("FineSlider")
+        slider.setRange(vmin, vmax)
+        slider.setMinimumHeight(20)
+        slider.setToolTip(meaning_tooltip)
+        slider.valueChanged.connect(slot)
+        slider.installEventFilter(self)
+
+        val_lbl = QLabel("")
+        val_lbl.setMinimumWidth(76)
+        val_lbl.setMinimumHeight(20)
+        val_lbl.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        val_lbl.setToolTip(meaning_tooltip)
+        val_lbl.setStyleSheet(
+            'color: #d8b272; font-family: Consolas, "Pretendard", monospace; font-weight: 600; background: transparent;'
+        )
+
+        row_lay.addWidget(lbl)
+        row_lay.addWidget(slider, stretch=1)
+        row_lay.addWidget(val_lbl)
+
+        parent_layout.addWidget(row_widget)
+        return row_widget, slider, val_lbl
+
+    # ------------------------------------------------------------------
+    # State <-> UI Sync
+    # ------------------------------------------------------------------
+    def _sync_ui_from_settings(self) -> None:
+        self._updating_ui = True
+        s = self._settings
+
+        self.btn_power.setProperty("active", s.enabled)
+        self.btn_power.setIcon(self._ico_power_on if s.enabled else self._ico_power_off)
+        self.btn_power.setToolTip(
+            "보호 켜짐 (클릭하여 바이패스)" if s.enabled else "바이패스 (클릭하여 보호 켜기)"
+        )
+        self.btn_power.style().unpolish(self.btn_power)
+        self.btn_power.style().polish(self.btn_power)
+
+        self.graph_widget.set_ceiling_db(s.ceiling_db)
+        self.graph_widget.set_floor_db(s.floor_db)
+        self.graph_widget.set_limiter_active(s.enabled)
+        self.slider_recovery.setValue(int(round(s.recovery_ms)))
+        self.slider_ratio.setValue(50 if s.ratio >= 50 else int(round(s.ratio)))
+        self._update_dyn_labels()
+
+        self.btn_graph.setChecked(s.graph_enabled)
+        self.btn_graph.setIcon(self._ico_wave_on if s.graph_enabled else self._ico_wave_off)
+        self.btn_graph.setToolTip(
+            "실시간 그래프 끄기 (게임 성능 최적화)" if s.graph_enabled else "실시간 그래프 켜기"
+        )
+
+        self.btn_pin.setChecked(s.always_on_top)
+        self.btn_pin.setIcon(self._ico_pin_on if s.always_on_top else self._ico_pin_off)
+        self.btn_pin.setToolTip("항상 위 고정 중 (클릭하여 해제)" if s.always_on_top else "항상 위 고정")
+        self._updating_ui = False
+
+    def _update_dyn_labels(self) -> None:
+        s = self._settings
+        self.lbl_recovery.setText(f"{s.recovery_ms:.0f} ms")
+        self.lbl_ratio.setText("∞ : 1" if s.ratio >= 50 else f"{s.ratio:.0f} : 1")
+
+    def _push_settings(self) -> None:
+        self._settings.clamped()
+        self._engine.update_settings(self._settings)
+        self._save_timer.start()
+
+    def _persist_settings(self) -> None:
+        try:
+            save_settings(self._settings)
+        except Exception:
+            pass
+
+    def _set_status_style(self, is_lim: bool, is_boost: bool = False) -> None:
+        changed = (is_lim != self._last_limiting_prop) or (is_boost != self._last_boosting_prop)
+        if changed:
+            self._last_limiting_prop = is_lim
+            self._last_boosting_prop = is_boost
+            self.lbl_status_hint.setProperty("limiting", is_lim)
+            self.lbl_status_hint.setProperty("boosting", is_boost and not is_lim)
+            self.lbl_status_hint.style().unpolish(self.lbl_status_hint)
+            self.lbl_status_hint.style().polish(self.lbl_status_hint)
+
+    def _apply_graph_mode(self, enabled: bool) -> None:
+        self._engine.set_graph_active(enabled)
+        self.graph_widget.set_graph_enabled(enabled)
+        if enabled:
+            if not self._ui_timer.isActive():
+                self._ui_timer.start()
+        else:
+            self._ui_timer.stop()
+            self._set_status_style(False, False)
+            self._sync_static_status_once()
+
+    def _sync_static_status_once(self) -> None:
+        t = self._engine.get_telemetry()
+        if self.banner_vbcable.isVisible() != t.vbcable_missing:
+            self.banner_vbcable.setVisible(t.vbcable_missing)
+        self.lbl_device_badge.setText(t.device_name)
+        self.graph_widget.set_limiter_active(t.limiter_active)
+
+        if not self._settings.graph_enabled:
+            self._set_status_style(False, False)
+            if t.standby_reason:
+                self.lbl_status_hint.setText(t.standby_reason)
+            else:
+                self.lbl_status_hint.setText("보호 작동 중 (그래프 꺼짐)")
+
+    # ------------------------------------------------------------------
+    # Control Handlers
+    # ------------------------------------------------------------------
+    def _on_toggle_power(self) -> None:
+        self._settings.enabled = not self._settings.enabled
+        self._sync_ui_from_settings()
+        self._push_settings()
+        if not self._settings.graph_enabled:
+            self._set_status_style(False, False)
+            self.lbl_status_hint.setText(
+                "보호 작동 중 (그래프 꺼짐)" if self._settings.enabled else "리미터 꺼짐 (바이패스)"
+            )
+
+    def _on_graph_toggled(self, checked: bool) -> None:
+        if self._updating_ui:
+            return
+        self._settings.graph_enabled = checked
+        self.btn_graph.setIcon(self._ico_wave_on if checked else self._ico_wave_off)
+        self.btn_graph.setToolTip(
+            "실시간 그래프 끄기 (게임 성능 최적화)" if checked else "실시간 그래프 켜기"
+        )
+        self._apply_graph_mode(checked)
+        self._push_settings()
+
+    def _on_ceiling_dragged(self, db: float) -> None:
+        self._settings.ceiling_db = db
+        self._settings.clamped()
+        self.graph_widget.set_ceiling_db(self._settings.ceiling_db)
+        self.graph_widget.set_floor_db(self._settings.floor_db)
+        self._push_settings()
+
+    def _on_floor_dragged(self, db: float) -> None:
+        self._settings.floor_db = db
+        self._settings.clamped()
+        self.graph_widget.set_floor_db(self._settings.floor_db)
+        self._push_settings()
+
+    def _on_retry_device_setup(self) -> None:
+        self._engine.retry_device_setup()
+        QTimer.singleShot(600, self._sync_static_status_once)
+
+    @staticmethod
+    def _open_windows_app_mixer() -> None:
+        try:
+            os.startfile("ms-settings:apps-volume")
+        except Exception:
+            pass
+
+    def _show_help_tooltip(self) -> None:
+        pos = self.btn_help.mapToGlobal(QPoint(0, self.btn_help.height() + 4))
+        QToolTip.showText(pos, self.btn_help.toolTip(), self.btn_help)
+
+    def _on_dyn_changed(self) -> None:
+        if self._updating_ui:
+            return
+        self._settings.recovery_ms = float(self.slider_recovery.value())
+        r_val = self.slider_ratio.value()
+        self._settings.ratio = 100.0 if r_val >= 50 else float(r_val)
+        self._update_dyn_labels()
+        self._push_settings()
+
+    def _on_pin_toggled(self, checked: bool) -> None:
+        if self._updating_ui:
+            return
+        self._settings.always_on_top = checked
+        self.btn_pin.setIcon(self._ico_pin_on if checked else self._ico_pin_off)
+        self.btn_pin.setToolTip("항상 위 고정 중 (클릭하여 해제)" if checked else "항상 위 고정")
+        self._apply_always_on_top(checked)
+        self._push_settings()
+
+    def _apply_always_on_top(self, on_top: bool) -> None:
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, bool(on_top))
+        self.setWindowFlag(Qt.WindowCloseButtonHint, True)
+        if was_visible:
+            self.show()
+
+    # ------------------------------------------------------------------
+    # 30 FPS Telemetry Update (runs ONLY when graph is manually ON)
+    # ------------------------------------------------------------------
+    def _on_telemetry_tick(self) -> None:
+        if not self._settings.graph_enabled:
+            return
+        if self.isMinimized() or not self.isVisible():
+            return
+        if not self.isActiveWindow() and not self._settings.always_on_top:
+            return
+
+        t = self._engine.get_telemetry()
+
+        if self.banner_vbcable.isVisible() != t.vbcable_missing:
+            self.banner_vbcable.setVisible(t.vbcable_missing)
+
+        self.graph_widget.push_sample(t.input_db, t.output_db, t.gain_reduction_db, t.limiter_active)
+
+        is_lim = bool(not t.standby_reason and t.is_limiting)
+        is_boost = bool(not t.standby_reason and not is_lim and t.is_boosting)
+        self._set_status_style(is_lim, is_boost)
+
+        if t.standby_reason:
+            self.lbl_status_hint.setText(t.standby_reason)
+        elif is_lim:
+            self.lbl_status_hint.setText(f"차단 중 (-{t.gain_reduction_db:.1f} dB)")
+        elif is_boost:
+            self.lbl_status_hint.setText(f"증폭 중 (+{t.boost_db:.1f} dB)")
+        else:
+            self.lbl_status_hint.setText("보호 작동 중")
+
+        self.lbl_device_badge.setText(t.device_name)
+
+    # ------------------------------------------------------------------
+    # Clean Shutdown
+    # ------------------------------------------------------------------
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._cleanup()
+        event.accept()
+
+    def _cleanup(self) -> None:
+        self._ui_timer.stop()
+        self._save_timer.stop()
+        self._persist_settings()
+        self._engine.stop()

@@ -1,0 +1,21 @@
+# Virtual environments & Python caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build outputs & binaries (distributed via GitHub Releases)
+build/
+dist/
+*.exe
+*.lnk
+
+# Local runtime settings
+comtac_vi_settings.json
+settings.json
+
+# Legacy spec files (keep current Peltor_ComTac_VI_v0.5.spec)
+Peltor_ComTac_VI.spec
+Peltor_ComTac_VI_v0.2.spec
+Peltor_ComTac_VI_v0.3.spec
+Peltor_ComTac_VI_v0.4.spec

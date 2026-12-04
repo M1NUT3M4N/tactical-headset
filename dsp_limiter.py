@@ -1,0 +1,823 @@
+"""Dedicated 5ms Lookahead Mastering Brickwall Audio DSP Limiter (Manual Routing, Zero-Clipping & Zero-Lag).
+
+Key real-time audio engineering features:
+- True Mastering Lookahead Limiter: 5.0ms peak-hold lookahead + 2.5ms FIR moving-average smoother
+  -> Reaches 100.000% of required gain reduction BEFORE the transient arrives (ZERO digital hard clipping, ZERO overshoot!)
+- Decoupled WASAPI InputStream (CABLE Output) -> 32ms Drift-Absorbing Ring Buffer (with 2ms crossfade) -> OutputStream
+- Native WASAPI blocksize (0) + WasapiSettings(auto_convert=True), no aggressive Pro Audio thread preemption
+- Single reusable IAudioEndpointVolume COM handle (zero per-second COM open/close churn)
+- Zero automatic per-app routing and zero background COM audio session scanning
+- Manual graph pause/off switches telemetry loop from 30 Hz down to 1 Hz idle
+"""
+
+from __future__ import annotations
+
+import atexit
+import math
+import re
+import threading
+import time
+from dataclasses import dataclass, replace
+from typing import List, Optional, Tuple
+
+import comtypes
+import numpy as np
+import sounddevice as sd
+
+from config import LimiterSettings
+from device_router import (
+    EndpointInfo,
+    EndpointVolumeWatcher,
+    find_preferred_real_headset,
+    find_vbcable_input_endpoint,
+    is_vbcable_name,
+    set_endpoint_volume_scalar,
+)
+
+FLOOR_DB = -72.0
+BOOST_OFF_DB = -60.0
+UPWARD_SLOPE = 0.80  # 5:1 upward compression (preserves distance cues while lifting quiet sounds)
+MAX_BOOST_DB = 18.0  # Hard ceiling on upward boost so room/wind noise never explodes
+NOISE_GATE_LOW_DB = -58.0  # Below this = silence (0 dB boost)
+NOISE_GATE_HIGH_DB = -50.0  # Above this = full upward compression (smoothstep taper between -58 and -50 dB)
+BOOST_ATTACK_MS = 35.0  # Gentle ramp-up into boost (zero pumping)
+BOOST_RELEASE_MS = 2.5  # Instant drop-out when loud transient arrives
+LOOKAHEAD_MS = 5.0
+SMOOTH_ATTACK_MS = 2.5  # <= LOOKAHEAD_MS so FIR ramp reaches 100% BEFORE transient hits!
+SUB_STEP = 32  # 0.67 ms smooth hold/release granularity
+VOL_POLL_SEC = 1.0
+
+
+def _extract_hw_tag(name: str) -> str:
+    m = re.search(r"\(([^)]+)\)", name or "")
+    return m.group(1).strip().lower() if m else ""
+
+
+def find_wasapi_dsp_devices(target_output_name: str = "") -> Tuple[Optional[int], Optional[int], str, int]:
+    """Find PortAudio WASAPI indices for (CABLE Output input, Physical Headset output, headset_name, sample_rate)."""
+    hostapis = sd.query_hostapis()
+    wasapi_idx = None
+    for i, h in enumerate(hostapis):
+        if "WASAPI" in h["name"].upper():
+            wasapi_idx = i
+            break
+    if wasapi_idx is None:
+        return (None, None, "WASAPI 없음", 48000)
+
+    devices = sd.query_devices()
+    cable_in_idx: Optional[int] = None
+    cable_sr: int = 48000
+    out_idx: Optional[int] = None
+    out_name: str = "출력 장치 없음"
+    out_sr: int = 48000
+
+    for i, d in enumerate(devices):
+        if d["hostapi"] != wasapi_idx or d["max_input_channels"] < 2:
+            continue
+        low = d["name"].lower()
+        if "cable output" in low or ("vb-audio" in low and "output" in low):
+            cable_in_idx = i
+            cable_sr = int(round(d["default_samplerate"])) or 48000
+            break
+
+    target_low = (target_output_name or "").strip().lower()
+    target_tag = _extract_hw_tag(target_output_name)
+    candidates: List[Tuple[int, dict]] = []
+    for i, d in enumerate(devices):
+        if d["hostapi"] != wasapi_idx or d["max_output_channels"] < 2:
+            continue
+        if is_vbcable_name(d["name"]):
+            continue
+        candidates.append((i, d))
+
+    if target_low:
+        for i, d in candidates:
+            d_low = d["name"].strip().lower()
+            if d_low == target_low or target_low in d_low or d_low in target_low:
+                out_idx, out_name, out_sr = i, d["name"], int(round(d["default_samplerate"]))
+                break
+
+    if out_idx is None and target_tag:
+        for i, d in candidates:
+            if target_tag in d["name"].lower():
+                out_idx, out_name, out_sr = i, d["name"], int(round(d["default_samplerate"]))
+                break
+
+    if out_idx is None:
+        def_out = hostapis[wasapi_idx].get("default_output_device", -1)
+        if def_out is not None and def_out >= 0:
+            for i, d in candidates:
+                if i == def_out:
+                    out_idx, out_name, out_sr = i, d["name"], int(round(d["default_samplerate"]))
+                    break
+
+    if out_idx is None and candidates:
+        out_idx, d = candidates[0]
+        out_name = d["name"]
+        out_sr = int(round(d["default_samplerate"]))
+
+    chosen_sr = cable_sr if cable_sr in (44100, 48000) else (out_sr if out_sr in (44100, 48000) else 48000)
+    return (cable_in_idx, out_idx, out_name, chosen_sr)
+
+
+class AudioRingBuffer:
+    """Lock-protected stereo float32 ring buffer (32ms cushion) with 2ms crossfade drift absorption."""
+
+    def __init__(self, sample_rate: int = 48000, capacity_ms: float = 160.0, target_cushion_ms: float = 32.0) -> None:
+        self._sr = max(8000, int(sample_rate))
+        self._cap = max(4096, int(round(self._sr * capacity_ms / 1000.0)))
+        self._target = max(1440, int(round(self._sr * target_cushion_ms / 1000.0)))
+        self._high_water = min(self._cap - 960, int(round(self._sr * 0.075)))  # ~75ms high-water
+        self._xfade_len = max(32, int(round(self._sr * 0.002)))  # 2ms seamless crossfade
+        self._xfade_in = np.linspace(0.0, 1.0, self._xfade_len, dtype=np.float32)[:, None]
+        self._xfade_out = 1.0 - self._xfade_in
+        self._buf = np.zeros((self._cap, 2), dtype=np.float32)
+        self._tmp_old = np.zeros((self._xfade_len, 2), dtype=np.float32)
+        self._tmp_new = np.zeros((self._xfade_len, 2), dtype=np.float32)
+        self._rpos = 0
+        self._wpos = 0
+        self._count = 0
+        self._primed = False
+        self._lock = threading.Lock()
+        self.underflows = 0
+        self.drift_trims = 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._rpos = 0
+            self._wpos = 0
+            self._count = 0
+            self._primed = False
+
+    def _copy_from_ring(self, start: int, length: int, dst: np.ndarray) -> None:
+        start %= self._cap
+        first = min(length, self._cap - start)
+        dst[:first] = self._buf[start : start + first]
+        rem = length - first
+        if rem > 0:
+            dst[first:length] = self._buf[0:rem]
+
+    def _copy_to_ring(self, start: int, src: np.ndarray) -> None:
+        length = src.shape[0]
+        start %= self._cap
+        first = min(length, self._cap - start)
+        self._buf[start : start + first] = src[:first]
+        rem = length - first
+        if rem > 0:
+            self._buf[0:rem] = src[first:]
+
+    def write(self, frames: np.ndarray) -> None:
+        n = frames.shape[0]
+        if n == 0:
+            return
+        with self._lock:
+            if n >= self._cap:
+                frames = frames[-self._target :]
+                n = frames.shape[0]
+                self._rpos = 0
+                self._wpos = 0
+                self._count = 0
+
+            # Seamless 2ms crossfade drift trim if input clock gradually outruns headset clock
+            if self._count + n > self._high_water:
+                drop = max(0, (self._count + n) - self._target)
+                drop = min(drop, max(0, self._count - self._xfade_len))
+                if drop > 0:
+                    xf = self._xfade_len
+                    old_pos = self._rpos
+                    new_pos = (self._rpos + drop) % self._cap
+                    self._copy_from_ring(old_pos, xf, self._tmp_old)
+                    self._copy_from_ring(new_pos, xf, self._tmp_new)
+                    blended = self._tmp_old * self._xfade_out + self._tmp_new * self._xfade_in
+                    self._copy_to_ring(new_pos, blended)
+                    self._rpos = new_pos
+                    self._count -= drop
+                    self.drift_trims += 1
+
+            self._copy_to_ring(self._wpos, frames)
+            self._wpos = (self._wpos + n) % self._cap
+            self._count += n
+            if not self._primed and self._count >= self._target:
+                self._primed = True
+
+    def read_into(self, out: np.ndarray) -> None:
+        n = out.shape[0]
+        with self._lock:
+            if not self._primed or self._count == 0:
+                out.fill(0.0)
+                return
+
+            if self._count < n:
+                avail = self._count
+                self._copy_from_ring(self._rpos, avail, out)
+                fade_len = min(avail, 64)
+                if fade_len > 1:
+                    fade = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)[:, None]
+                    out[avail - fade_len : avail] *= fade
+                out[avail:].fill(0.0)
+                self._rpos = (self._rpos + avail) % self._cap
+                self._count = 0
+                self._primed = False
+                self.underflows += 1
+                return
+
+            self._copy_from_ring(self._rpos, n, out)
+            self._rpos = (self._rpos + n) % self._cap
+            self._count -= n
+
+
+@dataclass
+class TelemetrySnapshot:
+    input_db: float = FLOOR_DB
+    output_db: float = FLOOR_DB
+    gain_reduction_db: float = 0.0
+    boost_db: float = 0.0
+    ceiling_db: float = -18.0
+    floor_db: float = BOOST_OFF_DB
+    is_limiting: bool = False
+    is_boosting: bool = False
+    device_name: str = "감지 중"
+    limiter_active: bool = True
+    standby_reason: str = ""
+    dsp_ready: bool = False
+    vbcable_missing: bool = False
+
+
+class BrickwallDspProcessor:
+    """Zero-Clipping 5ms Lookahead Mastering Brickwall DSP kernel.
+
+    Uses 5.0ms peak-hold lookahead + 2.5ms FIR moving-average smoothing:
+    Because the moving-average length (2.5ms) <= lookahead (5.0ms), the smooth gain
+    envelope mathematically reaches 100.000% of required attenuation BEFORE any transient
+    reaches the output, eliminating digital flat-top clipping distortion while guaranteeing
+    0.000 dB overshoot!
+    """
+
+    def __init__(self, sample_rate: int = 48000, lookahead_ms: float = LOOKAHEAD_MS, max_block: int = 4096) -> None:
+        self.sample_rate = max(8000, int(sample_rate))
+        self.lookahead_samples = max(2, int(round(self.sample_rate * lookahead_ms / 1000.0)))
+        self.smooth_samples = max(1, min(self.lookahead_samples, int(round(self.sample_rate * SMOOTH_ATTACK_MS / 1000.0))))
+        self._delay_buf = np.zeros((self.lookahead_samples, 2), dtype=np.float32)
+        self._env_hist = np.zeros(self.smooth_samples - 1, dtype=np.float32)
+        self._current_gr_db: float = 0.0
+        self._hold_remaining_ms: float = 0.0
+        self._boost_det_db: float = FLOOR_DB
+        self._current_boost_db: float = 0.0
+        self._unit_ramps = {
+            k: np.linspace(0.0, 1.0, k, dtype=np.float32) for k in range(1, SUB_STEP + 1)
+        }
+        self._alloc_scratch(max_block)
+
+    def _alloc_scratch(self, max_block: int) -> None:
+        self._max_block = max_block
+        full_len = self.lookahead_samples + max_block
+        self._full_buf = np.zeros((full_len, 2), dtype=np.float32)
+        self._full_abs = np.zeros(full_len, dtype=np.float32)
+        self._abs_tmp = np.zeros(full_len, dtype=np.float32)
+        self._future_db = np.zeros(max_block, dtype=np.float32)
+        self._curr_db = np.zeros(max_block, dtype=np.float32)
+        self._boost_env = np.zeros(max_block, dtype=np.float32)
+        self._target_gr = np.zeros(max_block, dtype=np.float32)
+        self._env_raw = np.zeros(max_block, dtype=np.float32)
+        self._fir_in = np.zeros((self.smooth_samples - 1) + max_block, dtype=np.float32)
+        self._cumsum = np.zeros((self.smooth_samples - 1) + max_block + 1, dtype=np.float64)
+        self._gr_smooth = np.zeros(max_block, dtype=np.float32)
+        self._gains = np.zeros(max_block, dtype=np.float32)
+        self._out_buf = np.zeros((max_block, 2), dtype=np.float32)
+        self._out_abs = np.zeros(max_block, dtype=np.float32)
+
+    def reset(self) -> None:
+        self._delay_buf.fill(0.0)
+        self._env_hist.fill(0.0)
+        self._current_gr_db = 0.0
+        self._hold_remaining_ms = 0.0
+        self._boost_det_db = FLOOR_DB
+        self._current_boost_db = 0.0
+
+    def process_block(
+        self,
+        in_block: np.ndarray,
+        cfg: LimiterSettings,
+        headset_offset_db: float = 0.0,
+        compute_telemetry: bool = True,
+    ) -> Tuple[np.ndarray, float, float, float, float]:
+        n = in_block.shape[0]
+        if n == 0:
+            return (in_block, FLOOR_DB, FLOOR_DB, 0.0, 0.0)
+        if n > self._max_block:
+            self._alloc_scratch(max(n * 2, self._max_block * 2))
+
+        L = self.lookahead_samples
+        M = self.smooth_samples
+        full = self._full_buf[: L + n]
+        full[:L] = self._delay_buf
+        full[L : L + n] = in_block
+        y_dry = full[:n]
+        self._delay_buf[:] = full[n : n + L]
+
+        y_out = self._out_buf[:n]
+
+        if not cfg.enabled:
+            self._current_gr_db = 0.0
+            self._hold_remaining_ms = 0.0
+            self._boost_det_db = FLOOR_DB
+            self._current_boost_db = 0.0
+            self._env_hist.fill(0.0)
+            y_out[:] = y_dry
+            if not compute_telemetry:
+                return (y_out, FLOOR_DB, FLOOR_DB, 0.0, 0.0)
+            dry_peak_lin = float(np.max(np.abs(y_dry)))
+            in_db = max(FLOOR_DB, 20.0 * math.log10(dry_peak_lin) + headset_offset_db) if dry_peak_lin > 1e-6 else FLOOR_DB
+            return (y_out, in_db, in_db, 0.0, 0.0)
+
+        dry_peak_lin = float(np.max(np.abs(y_dry)))
+        if (
+            dry_peak_lin < 1e-5
+            and self._current_gr_db <= 0.0
+            and self._hold_remaining_ms <= 0.0
+            and self._current_boost_db <= 0.01
+            and float(np.max(self._env_hist)) <= 0.0
+            and float(np.max(np.abs(in_block))) < 1e-5
+        ):
+            self._boost_det_db = FLOOR_DB
+            self._current_boost_db = 0.0
+            y_out[:] = y_dry
+            return (y_out, FLOOR_DB, FLOOR_DB, 0.0, 0.0)
+
+        in_db = (
+            max(FLOOR_DB, 20.0 * math.log10(dry_peak_lin) + headset_offset_db)
+            if (compute_telemetry and dry_peak_lin > 1e-6)
+            else FLOOR_DB
+        )
+
+        dsp_ceiling_db = min(0.0, cfg.ceiling_db - headset_offset_db)
+        dsp_ceiling_lin = 10.0 ** (dsp_ceiling_db / 20.0)
+        boost_enabled = cfg.floor_db > BOOST_OFF_DB + 0.1
+        dsp_floor_db = min(dsp_ceiling_db - 2.0, cfg.floor_db - headset_offset_db)
+        dsp_gate_low_db = min(dsp_floor_db - 6.0, NOISE_GATE_LOW_DB - headset_offset_db)
+        dsp_gate_high_db = min(dsp_floor_db - 1.0, NOISE_GATE_HIGH_DB - headset_offset_db)
+        gate_span = max(1.0, dsp_gate_high_db - dsp_gate_low_db)
+
+        # 1. Exact 5.0ms Lookahead Peak Envelope (sees every loud transient 240 samples ahead)
+        full_abs = self._full_abs[: L + n]
+        abs_tmp = self._abs_tmp[: L + n]
+        np.abs(full[:, 0], out=full_abs)
+        np.abs(full[:, 1], out=abs_tmp)
+        np.maximum(full_abs, abs_tmp, out=full_abs)
+
+        win = np.lib.stride_tricks.sliding_window_view(full_abs, L + 1)
+        future_db = self._future_db[:n]
+        np.max(win, axis=1, out=future_db)
+        np.maximum(future_db, 1e-6, out=future_db)
+        np.log10(future_db, out=future_db)
+        future_db *= 20.0
+
+        dt_per_sample_ms = 1000.0 / self.sample_rate
+
+        # 1.5 Quiet-Sound Upward Compression (smooth RMS + noise gate + instant drop on loud lookahead)
+        boost_env = self._boost_env[:n]
+        has_boost = boost_enabled or self._current_boost_db > 0.01
+        if has_boost:
+            prev_boost = self._current_boost_db
+            pos = 0
+            while pos < n:
+                end = min(n, pos + SUB_STEP)
+                sub_len = end - pos
+                dt_ms = sub_len * dt_per_sample_ms
+
+                sub_slice = y_dry[pos:end]
+                sub_rms_sq = float(np.mean(sub_slice * sub_slice))
+                sub_rms_db = (10.0 * math.log10(sub_rms_sq)) if sub_rms_sq > 1e-12 else FLOOR_DB
+                # Add +3.01 dB so a sine wave's RMS matches its peak dB reference on the graph
+                sub_level_db = max(sub_rms_db + 3.01, float(future_db[pos:end].max()) - 6.0)
+                t_future = float(future_db[pos:end].max())
+
+                if sub_level_db >= self._boost_det_db:
+                    det_alpha = 1.0 - math.exp(-dt_ms / 5.0)
+                else:
+                    det_alpha = 1.0 - math.exp(-dt_ms / 60.0)
+                self._boost_det_db += det_alpha * (sub_level_db - self._boost_det_db)
+
+                if (
+                    not boost_enabled
+                    or t_future >= dsp_floor_db
+                    or self._current_gr_db > 0.5
+                    or self._boost_det_db <= dsp_gate_low_db
+                ):
+                    desired_boost = 0.0
+                else:
+                    if self._boost_det_db < dsp_gate_high_db:
+                        gt = (self._boost_det_db - dsp_gate_low_db) / gate_span
+                        gate_w = gt * gt * (3.0 - 2.0 * gt)
+                    else:
+                        gate_w = 1.0
+                    shortage = max(0.0, dsp_floor_db - self._boost_det_db)
+                    desired_boost = min(MAX_BOOST_DB, shortage * UPWARD_SLOPE * gate_w)
+                    max_safe = max(0.0, dsp_ceiling_db - t_future)
+                    if desired_boost > max_safe:
+                        desired_boost = max_safe
+
+                if desired_boost >= self._current_boost_db:
+                    b_alpha = 1.0 - math.exp(-dt_ms / BOOST_ATTACK_MS)
+                else:
+                    b_alpha = 1.0 - math.exp(-dt_ms / BOOST_RELEASE_MS)
+                self._current_boost_db += b_alpha * (desired_boost - self._current_boost_db)
+                if self._current_boost_db < 0.02 and desired_boost <= 0.0:
+                    self._current_boost_db = 0.0
+
+                ramp = self._unit_ramps[sub_len]
+                boost_env[pos:end] = prev_boost + (self._current_boost_db - prev_boost) * ramp
+                prev_boost = self._current_boost_db
+                pos = end
+        else:
+            boost_env.fill(0.0)
+
+        slope = 1.0 if cfg.ratio >= 50.0 else max(0.0, 1.0 - (1.0 / max(1.0, cfg.ratio)))
+        target_gr = self._target_gr[:n]
+        if has_boost:
+            curr_db = self._curr_db[:n]
+            np.maximum(full_abs[:n], 1e-6, out=curr_db)
+            np.log10(curr_db, out=curr_db)
+            curr_db *= 20.0
+            curr_db += boost_env
+            np.maximum(future_db, curr_db, out=target_gr)
+            np.subtract(target_gr, dsp_ceiling_db, out=target_gr)
+        else:
+            np.subtract(future_db, dsp_ceiling_db, out=target_gr)
+        np.maximum(target_gr, 0.0, out=target_gr)
+        if slope < 1.0:
+            target_gr *= slope
+        np.minimum(target_gr, 80.0, out=target_gr)
+
+        # 2. Instant Peak-Hold + Smooth Exponential Release (pre-smoothing stage)
+        #    Attack is instant HERE so the 2.5ms FIR moving-average below creates a 100% linear,
+        #    zero-distortion pre-ramp that finishes 2.5ms BEFORE the transient reaches y_dry!
+        env_raw = self._env_raw[:n]
+        prev_gr = self._current_gr_db
+        hold_ms = cfg.hold_ms
+        release_ms = cfg.release_ms
+
+        pos = 0
+        while pos < n:
+            end = min(n, pos + SUB_STEP)
+            sub_len = end - pos
+            dt_ms = sub_len * dt_per_sample_ms
+            t_gr = float(target_gr[pos:end].max())
+
+            if t_gr >= self._current_gr_db:
+                self._current_gr_db = t_gr
+                if t_gr > 0.2:
+                    self._hold_remaining_ms = hold_ms
+            else:
+                if self._hold_remaining_ms > 0.0:
+                    self._hold_remaining_ms = max(0.0, self._hold_remaining_ms - dt_ms)
+                else:
+                    alpha = 1.0 - math.exp(-dt_ms / release_ms)
+                    self._current_gr_db += alpha * (t_gr - self._current_gr_db)
+                    if self._current_gr_db < 0.04 and t_gr <= 0.01:
+                        self._current_gr_db = 0.0
+
+            if self._current_gr_db >= prev_gr:
+                # Hold instantaneous peak across this sub-block so FIR smoother gets exact full height
+                env_raw[pos:end] = self._current_gr_db
+            else:
+                ramp = self._unit_ramps[sub_len]
+                env_raw[pos:end] = prev_gr + (self._current_gr_db - prev_gr) * ramp
+            prev_gr = self._current_gr_db
+            pos = end
+
+        # 3. 2.5ms FIR Moving-Average Smoother via O(N) prefix sum (zero zipper noise, zero hard clipping!)
+        hist_len = M - 1
+        fir_in = self._fir_in[: hist_len + n]
+        if hist_len > 0:
+            fir_in[:hist_len] = self._env_hist
+            fir_in[hist_len:] = env_raw
+            self._env_hist[:] = fir_in[n : n + hist_len]
+            cs = self._cumsum[: hist_len + n + 1]
+            cs[0] = 0.0
+            np.cumsum(fir_in, dtype=np.float64, out=cs[1:])
+            gr_smooth = self._gr_smooth[:n]
+            gr_smooth[:] = ((cs[M : M + n] - cs[:n]) / float(M)).astype(np.float32)
+        else:
+            gr_smooth = env_raw
+
+        # 4. Apply combined stereo-linked smooth gain (upward boost - downward limiting)
+        gains = self._gains[:n]
+        if has_boost:
+            np.subtract(boost_env, gr_smooth, out=gains)
+            gains *= 0.05
+        else:
+            np.multiply(gr_smooth, -0.05, out=gains)
+        np.power(10.0, gains, out=gains)
+        np.multiply(y_dry, gains[:, None], out=y_out)
+
+        # 5. Mathematical safety net (only engages on floating-point rounding epsilon; normally 0 samples!)
+        if cfg.ratio >= 50.0:
+            out_abs = self._out_abs[:n]
+            tmp_r = self._abs_tmp[:n]
+            np.abs(y_out[:, 0], out=out_abs)
+            np.abs(y_out[:, 1], out=tmp_r)
+            np.maximum(out_abs, tmp_r, out=out_abs)
+            over = out_abs > dsp_ceiling_lin
+            if np.any(over):
+                scale = dsp_ceiling_lin / out_abs[over]
+                y_out[over] *= scale[:, None]
+
+        if not compute_telemetry:
+            return (y_out, FLOOR_DB, FLOOR_DB, 0.0, 0.0)
+
+        max_gr_block = float(np.max(gr_smooth))
+        max_boost_block = float(np.max(boost_env)) if has_boost else 0.0
+        out_peak_lin = float(np.max(np.abs(y_out)))
+        out_db = max(FLOOR_DB, 20.0 * math.log10(out_peak_lin) + headset_offset_db) if out_peak_lin > 1e-6 else FLOOR_DB
+        return (y_out, in_db, out_db, max_gr_block, max_boost_block)
+
+
+class LimiterEngine:
+    """Dedicated Mastering Brickwall DSP Engine with decoupled 32ms ring-buffer & reusable volume COM.
+
+    Zero automatic per-app routing, zero COM audio session scanning, and 1 Hz idle when graph is off.
+    """
+
+    def __init__(self, initial_settings: LimiterSettings) -> None:
+        self._settings_lock = threading.Lock()
+        self._settings: LimiterSettings = replace(initial_settings).clamped()
+        self._retry_event = threading.Event()
+        self._wakeup_event = threading.Event()
+
+        self._telemetry_lock = threading.Lock()
+        self._telemetry = TelemetrySnapshot(
+            ceiling_db=self._settings.ceiling_db,
+            floor_db=self._settings.floor_db,
+        )
+
+        self._stop_event = threading.Event()
+        self._monitor_thread: Optional[threading.Thread] = None
+        self._in_stream: Optional[sd.InputStream] = None
+        self._out_stream: Optional[sd.OutputStream] = None
+        self._ring: Optional[AudioRingBuffer] = None
+        self._dsp: Optional[BrickwallDspProcessor] = None
+        self._vol_watcher = EndpointVolumeWatcher()
+
+        self._graph_active: bool = bool(self._settings.graph_enabled)
+
+        self._vbc_ep: Optional[EndpointInfo] = None
+        self._real_ep: Optional[EndpointInfo] = None
+        self._actual_out_name: str = "감지 중"
+        self._headset_offset_db: float = 0.0
+        self._dsp_ready: bool = False
+        self._vbcable_missing: bool = False
+        self._error_reason: str = ""
+
+        self._cb_in_db: float = FLOOR_DB
+        self._cb_out_db: float = FLOOR_DB
+        self._cb_gr_db: float = 0.0
+        self._cb_boost_db: float = 0.0
+
+        atexit.register(self.stop)
+
+    def start(self) -> None:
+        if self._monitor_thread is not None and self._monitor_thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._monitor_thread = threading.Thread(target=self._run_manager, name="ComTacVIDspManager", daemon=True)
+        self._monitor_thread.start()
+
+    def stop(self) -> None:
+        if self._stop_event.is_set():
+            return
+        self._stop_event.set()
+        self._retry_event.set()
+        self._wakeup_event.set()
+        if self._monitor_thread is not None and self._monitor_thread.is_alive():
+            self._monitor_thread.join(timeout=2.5)
+
+    def update_settings(self, new_settings: LimiterSettings) -> None:
+        with self._settings_lock:
+            self._settings = replace(new_settings).clamped()
+            self._graph_active = bool(self._settings.graph_enabled)
+        self._wakeup_event.set()
+
+    def set_graph_active(self, active: bool) -> None:
+        self._graph_active = bool(active)
+        if not self._graph_active:
+            self._cb_in_db = FLOOR_DB
+            self._cb_out_db = FLOOR_DB
+            self._cb_gr_db = 0.0
+            self._cb_boost_db = 0.0
+        self._wakeup_event.set()
+
+    def get_settings(self) -> LimiterSettings:
+        with self._settings_lock:
+            return replace(self._settings)
+
+    def get_telemetry(self) -> TelemetrySnapshot:
+        with self._telemetry_lock:
+            return replace(self._telemetry)
+
+    def retry_device_setup(self) -> None:
+        self._retry_event.set()
+        self._wakeup_event.set()
+
+    def _input_callback(self, indata: np.ndarray, frames: int, time_info, status) -> None:
+        if self._dsp is None or self._ring is None:
+            return
+
+        with self._settings_lock:
+            cfg = self._settings
+
+        want_telemetry = self._graph_active
+        y_out, in_db, out_db, gr_db, boost_db = self._dsp.process_block(
+            indata, cfg, self._headset_offset_db, compute_telemetry=want_telemetry
+        )
+        self._ring.write(y_out)
+
+        if want_telemetry:
+            self._cb_in_db = max(in_db, self._cb_in_db - 1.5)
+            self._cb_out_db = max(out_db, self._cb_out_db - 1.5)
+            self._cb_gr_db = max(gr_db, self._cb_gr_db - 1.0)
+            self._cb_boost_db = max(boost_db, self._cb_boost_db - 1.0)
+
+    def _output_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
+        if self._ring is None:
+            outdata.fill(0.0)
+            return
+        self._ring.read_into(outdata)
+
+    def _open_dsp_streams(self) -> bool:
+        self._close_dsp_streams()
+        target_name = self._real_ep.friendly_name if self._real_ep else ""
+        in_idx, out_idx, out_name, sr = find_wasapi_dsp_devices(target_name)
+        if in_idx is None:
+            self._error_reason = "VB-CABLE 드라이버 설치가 필요합니다"
+            self._dsp_ready = False
+            return False
+        if out_idx is None:
+            self._error_reason = "출력 헤드셋/스피커를 찾을 수 없습니다"
+            self._dsp_ready = False
+            return False
+
+        self._actual_out_name = out_name
+        wasapi_extra = sd.WasapiSettings(auto_convert=True)
+        rates_to_try = [sr] + [r for r in (48000, 44100) if r != sr]
+        last_err: Optional[Exception] = None
+
+        for rate in rates_to_try:
+            in_stream = None
+            out_stream = None
+            try:
+                self._dsp = BrickwallDspProcessor(sample_rate=rate, lookahead_ms=LOOKAHEAD_MS)
+                self._ring = AudioRingBuffer(sample_rate=rate, capacity_ms=160.0, target_cushion_ms=32.0)
+
+                in_stream = sd.InputStream(
+                    device=in_idx,
+                    samplerate=rate,
+                    blocksize=0,
+                    channels=2,
+                    dtype="float32",
+                    latency="low",
+                    extra_settings=wasapi_extra,
+                    callback=self._input_callback,
+                )
+                out_stream = sd.OutputStream(
+                    device=out_idx,
+                    samplerate=rate,
+                    blocksize=0,
+                    channels=2,
+                    dtype="float32",
+                    latency="low",
+                    extra_settings=wasapi_extra,
+                    callback=self._output_callback,
+                )
+                in_stream.start()
+                out_stream.start()
+                self._in_stream = in_stream
+                self._out_stream = out_stream
+                self._dsp_ready = True
+                self._error_reason = ""
+                return True
+            except Exception as exc:
+                last_err = exc
+                for st in (out_stream, in_stream):
+                    if st is not None:
+                        try:
+                            st.stop()
+                            st.close()
+                        except Exception:
+                            pass
+
+        self._error_reason = f"DSP 스트림 오류: {last_err}"
+        self._dsp_ready = False
+        self._close_dsp_streams()
+        return False
+
+    def _close_dsp_streams(self) -> None:
+        for st in (self._out_stream, self._in_stream):
+            if st is not None:
+                try:
+                    st.stop()
+                    st.close()
+                except Exception:
+                    pass
+        self._out_stream = None
+        self._in_stream = None
+        self._dsp_ready = False
+
+    def _initialize_audio_pipeline(self, reinit_portaudio: bool = False) -> None:
+        self._close_dsp_streams()
+        self._vol_watcher.close()
+        if reinit_portaudio:
+            try:
+                sd._terminate()
+                sd._initialize()
+            except Exception:
+                pass
+
+        self._vbc_ep = find_vbcable_input_endpoint()
+        self._real_ep = find_preferred_real_headset()
+
+        if self._vbc_ep is None:
+            self._vbcable_missing = True
+            self._error_reason = "VB-CABLE 드라이버 설치가 필요합니다"
+            return
+
+        self._vbcable_missing = False
+        if self._real_ep is None:
+            self._error_reason = "출력 헤드셋/스피커를 찾을 수 없습니다"
+            return
+
+        set_endpoint_volume_scalar(self._vbc_ep.endpoint_id, 1.0)
+        # Attach a single reusable IAudioEndpointVolume COM handle for the lifetime of the stream
+        self._vol_watcher.attach(self._real_ep.endpoint_id)
+        self._headset_offset_db = self._vol_watcher.get_level_db(0.0)
+
+        if not self._open_dsp_streams() and "VB-CABLE" in self._error_reason:
+            self._vbcable_missing = True
+
+    def _run_manager(self) -> None:
+        comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+        try:
+            self._initialize_audio_pipeline(reinit_portaudio=False)
+            last_vol_poll = 0.0
+
+            while not self._stop_event.is_set():
+                now = time.perf_counter()
+                cfg = self.get_settings()
+
+                if self._retry_event.is_set():
+                    self._retry_event.clear()
+                    self._initialize_audio_pipeline(reinit_portaudio=True)
+
+                # Direct 1-call read on reused COM handle (zero open/close churn)
+                if now - last_vol_poll >= VOL_POLL_SEC:
+                    last_vol_poll = now
+                    self._headset_offset_db = self._vol_watcher.get_level_db(self._headset_offset_db)
+
+                standby_reason = ""
+                active = cfg.enabled and self._dsp_ready
+                if not self._dsp_ready:
+                    standby_reason = self._error_reason or "DSP 초기화 중"
+                elif not cfg.enabled:
+                    standby_reason = "리미터 꺼짐 (바이패스)"
+
+                if self._graph_active:
+                    in_db = self._cb_in_db
+                    out_db = self._cb_out_db
+                    gr_db = self._cb_gr_db
+                    boost_db = self._cb_boost_db
+                    self._cb_in_db = max(FLOOR_DB, self._cb_in_db - 2.5)
+                    self._cb_out_db = max(FLOOR_DB, self._cb_out_db - 2.5)
+                    self._cb_gr_db = max(0.0, self._cb_gr_db - 1.8)
+                    self._cb_boost_db = max(0.0, self._cb_boost_db - 1.8)
+                else:
+                    in_db = FLOOR_DB
+                    out_db = FLOOR_DB
+                    gr_db = 0.0
+                    boost_db = 0.0
+
+                with self._telemetry_lock:
+                    self._telemetry = TelemetrySnapshot(
+                        input_db=in_db,
+                        output_db=out_db,
+                        gain_reduction_db=gr_db,
+                        boost_db=boost_db,
+                        ceiling_db=cfg.ceiling_db,
+                        floor_db=cfg.floor_db,
+                        is_limiting=active and self._graph_active and gr_db > 0.25,
+                        is_boosting=active and self._graph_active and boost_db > 0.4,
+                        device_name=self._actual_out_name if self._dsp_ready else (
+                            self._real_ep.friendly_name if self._real_ep else "장치 없음"
+                        ),
+                        limiter_active=active,
+                        standby_reason=standby_reason,
+                        dsp_ready=self._dsp_ready,
+                        vbcable_missing=self._vbcable_missing,
+                    )
+
+                wait_sec = 0.033 if self._graph_active else VOL_POLL_SEC
+                self._wakeup_event.wait(timeout=wait_sec)
+                self._wakeup_event.clear()
+        finally:
+            self._close_dsp_streams()
+            self._vol_watcher.close()
+            comtypes.CoUninitialize()
