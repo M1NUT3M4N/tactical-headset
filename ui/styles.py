@@ -1,4 +1,4 @@
-"""Flat architectural pro-audio QSS theme for Peltor ComTac VI v0.5.
+"""Flat architectural pro-audio QSS theme for Peltor ComTac VI v0.6.
 
 Design rules:
 - Pretendard typography throughout
@@ -91,19 +91,8 @@ QLabel#DeviceText {
 QLabel#StatusText {
     font-family: "Pretendard", sans-serif;
     font-size: 12px;
-    font-weight: 500;
-    color: #8f9a8c;
+    font-weight: 600;
     background: transparent;
-}
-
-QLabel#StatusText[limiting="true"] {
-    color: #e26d5a;
-    font-weight: 600;
-}
-
-QLabel#StatusText[boosting="true"] {
-    color: #5ab8c9;
-    font-weight: 600;
 }
 
 QPushButton {

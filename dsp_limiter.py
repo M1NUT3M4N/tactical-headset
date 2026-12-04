@@ -36,12 +36,14 @@ from device_router import (
 
 FLOOR_DB = -72.0
 BOOST_OFF_DB = -60.0
-UPWARD_SLOPE = 0.80  # 5:1 upward compression (preserves distance cues while lifting quiet sounds)
+UPWARD_SLOPE = 0.85  # Strong upward compression (lifts -58..-45 dB footsteps cleanly while keeping distance cues)
 MAX_BOOST_DB = 18.0  # Hard ceiling on upward boost so room/wind noise never explodes
-NOISE_GATE_LOW_DB = -58.0  # Below this = silence (0 dB boost)
-NOISE_GATE_HIGH_DB = -50.0  # Above this = full upward compression (smoothstep taper between -58 and -50 dB)
-BOOST_ATTACK_MS = 35.0  # Gentle ramp-up into boost (zero pumping)
-BOOST_RELEASE_MS = 2.5  # Instant drop-out when loud transient arrives
+NOISE_GATE_LOW_DB = -66.0  # Pure silence floor (0 dB boost below -66 dB on graph)
+NOISE_GATE_HIGH_DB = -60.0  # Full boost active for all audible sounds above -60 dB on graph
+BOOST_DET_ATTACK_MS = 1.5  # Fast peak-envelope rise (catches brief 30ms footsteps immediately!)
+BOOST_DET_RELEASE_MS = 120.0  # Smooth peak-envelope hold/decay (zero bass-cycle ripple or pumping)
+BOOST_ATTACK_MS = 12.0  # Responsive boost engage (lifts short footsteps instead of missing them)
+BOOST_RELEASE_MS = 8.0  # Tight continuous drop-out so footsteps settle right at the boost line without hitting ceiling
 LOOKAHEAD_MS = 5.0
 SMOOTH_ATTACK_MS = 2.5  # <= LOOKAHEAD_MS so FIR ramp reaches 100% BEFORE transient hits!
 SUB_STEP = 32  # 0.67 ms smooth hold/release granularity
@@ -271,12 +273,13 @@ class BrickwallDspProcessor:
     def _alloc_scratch(self, max_block: int) -> None:
         self._max_block = max_block
         full_len = self.lookahead_samples + max_block
+        self._boosted_in = np.zeros((max_block, 2), dtype=np.float32)
+        self._boost_env = np.zeros(max_block, dtype=np.float32)
+        self._boost_gains = np.zeros(max_block, dtype=np.float32)
         self._full_buf = np.zeros((full_len, 2), dtype=np.float32)
         self._full_abs = np.zeros(full_len, dtype=np.float32)
         self._abs_tmp = np.zeros(full_len, dtype=np.float32)
         self._future_db = np.zeros(max_block, dtype=np.float32)
-        self._curr_db = np.zeros(max_block, dtype=np.float32)
-        self._boost_env = np.zeros(max_block, dtype=np.float32)
         self._target_gr = np.zeros(max_block, dtype=np.float32)
         self._env_raw = np.zeros(max_block, dtype=np.float32)
         self._fir_in = np.zeros((self.smooth_samples - 1) + max_block, dtype=np.float32)
@@ -285,9 +288,12 @@ class BrickwallDspProcessor:
         self._gains = np.zeros(max_block, dtype=np.float32)
         self._out_buf = np.zeros((max_block, 2), dtype=np.float32)
         self._out_abs = np.zeros(max_block, dtype=np.float32)
+        self._dry_delay_buf = np.zeros((self.lookahead_samples, 2), dtype=np.float32)
+        self._dry_full = np.zeros((full_len, 2), dtype=np.float32)
 
     def reset(self) -> None:
         self._delay_buf.fill(0.0)
+        self._dry_delay_buf.fill(0.0)
         self._env_hist.fill(0.0)
         self._current_gr_db = 0.0
         self._hold_remaining_ms = 0.0
@@ -309,13 +315,14 @@ class BrickwallDspProcessor:
 
         L = self.lookahead_samples
         M = self.smooth_samples
-        full = self._full_buf[: L + n]
-        full[:L] = self._delay_buf
-        full[L : L + n] = in_block
-        y_dry = full[:n]
-        self._delay_buf[:] = full[n : n + L]
-
         y_out = self._out_buf[:n]
+
+        # Track time-aligned dry signal for accurate telemetry (input_db vs output_db)
+        dry_full = self._dry_full[: L + n]
+        dry_full[:L] = self._dry_delay_buf
+        dry_full[L : L + n] = in_block
+        y_orig_dry = dry_full[:n]
+        self._dry_delay_buf[:] = dry_full[n : n + L]
 
         if not cfg.enabled:
             self._current_gr_db = 0.0
@@ -323,30 +330,33 @@ class BrickwallDspProcessor:
             self._boost_det_db = FLOOR_DB
             self._current_boost_db = 0.0
             self._env_hist.fill(0.0)
-            y_out[:] = y_dry
+            self._delay_buf[:] = dry_full[n : n + L]
+            y_out[:] = y_orig_dry
             if not compute_telemetry:
                 return (y_out, FLOOR_DB, FLOOR_DB, 0.0, 0.0)
-            dry_peak_lin = float(np.max(np.abs(y_dry)))
+            dry_peak_lin = float(np.max(np.abs(y_orig_dry)))
             in_db = max(FLOOR_DB, 20.0 * math.log10(dry_peak_lin) + headset_offset_db) if dry_peak_lin > 1e-6 else FLOOR_DB
             return (y_out, in_db, in_db, 0.0, 0.0)
 
-        dry_peak_lin = float(np.max(np.abs(y_dry)))
+        in_peak_lin = float(np.max(np.abs(in_block)))
+        orig_peak_lin = float(np.max(np.abs(y_orig_dry)))
         if (
-            dry_peak_lin < 1e-5
+            in_peak_lin < 1e-5
+            and orig_peak_lin < 1e-5
             and self._current_gr_db <= 0.0
             and self._hold_remaining_ms <= 0.0
             and self._current_boost_db <= 0.01
             and float(np.max(self._env_hist)) <= 0.0
-            and float(np.max(np.abs(in_block))) < 1e-5
         ):
             self._boost_det_db = FLOOR_DB
             self._current_boost_db = 0.0
-            y_out[:] = y_dry
+            self._delay_buf.fill(0.0)
+            y_out[:] = y_orig_dry
             return (y_out, FLOOR_DB, FLOOR_DB, 0.0, 0.0)
 
         in_db = (
-            max(FLOOR_DB, 20.0 * math.log10(dry_peak_lin) + headset_offset_db)
-            if (compute_telemetry and dry_peak_lin > 1e-6)
+            max(FLOOR_DB, 20.0 * math.log10(orig_peak_lin) + headset_offset_db)
+            if (compute_telemetry and orig_peak_lin > 1e-6)
             else FLOOR_DB
         )
 
@@ -354,68 +364,70 @@ class BrickwallDspProcessor:
         dsp_ceiling_lin = 10.0 ** (dsp_ceiling_db / 20.0)
         boost_enabled = cfg.floor_db > BOOST_OFF_DB + 0.1
         dsp_floor_db = min(dsp_ceiling_db - 2.0, cfg.floor_db - headset_offset_db)
-        dsp_gate_low_db = min(dsp_floor_db - 6.0, NOISE_GATE_LOW_DB - headset_offset_db)
+        dsp_gate_low_db = min(dsp_floor_db - 4.0, NOISE_GATE_LOW_DB - headset_offset_db)
         dsp_gate_high_db = min(dsp_floor_db - 1.0, NOISE_GATE_HIGH_DB - headset_offset_db)
         gate_span = max(1.0, dsp_gate_high_db - dsp_gate_low_db)
-
-        # 1. Exact 5.0ms Lookahead Peak Envelope (sees every loud transient 240 samples ahead)
-        full_abs = self._full_abs[: L + n]
-        abs_tmp = self._abs_tmp[: L + n]
-        np.abs(full[:, 0], out=full_abs)
-        np.abs(full[:, 1], out=abs_tmp)
-        np.maximum(full_abs, abs_tmp, out=full_abs)
-
-        win = np.lib.stride_tricks.sliding_window_view(full_abs, L + 1)
-        future_db = self._future_db[:n]
-        np.max(win, axis=1, out=future_db)
-        np.maximum(future_db, 1e-6, out=future_db)
-        np.log10(future_db, out=future_db)
-        future_db *= 20.0
-
         dt_per_sample_ms = 1000.0 / self.sample_rate
 
-        # 1.5 Quiet-Sound Upward Compression (smooth RMS + noise gate + instant drop on loud lookahead)
-        boost_env = self._boost_env[:n]
+        # ------------------------------------------------------------------
+        # STAGE 1: Continuous Pre-Lookahead Peak-Envelope Upward Compression
+        #   Tracks Peak dB (matching the oscilloscope directly!) so transient footsteps
+        #   at -58..-45 dB Peak are lifted cleanly without waiting on slow RMS averages.
+        #   Runs BEFORE the 5.0ms lookahead delay line -> ZERO hard clipping!
+        # ------------------------------------------------------------------
         has_boost = boost_enabled or self._current_boost_db > 0.01
+        max_boost_block = 0.0
         if has_boost:
+            boost_env = self._boost_env[:n]
+            # Vectorized sub-block peak computation (1 NumPy op instead of per-slice calls)
+            n_full_subs = n // SUB_STEP
+            if n_full_subs > 0:
+                reshaped = np.abs(in_block[: n_full_subs * SUB_STEP]).reshape(n_full_subs, SUB_STEP, 2)
+                sub_peak_arr = np.max(reshaped, axis=(1, 2))
+            else:
+                sub_peak_arr = ()
+
             prev_boost = self._current_boost_db
+            sub_idx = 0
             pos = 0
             while pos < n:
                 end = min(n, pos + SUB_STEP)
                 sub_len = end - pos
                 dt_ms = sub_len * dt_per_sample_ms
 
-                sub_slice = y_dry[pos:end]
-                sub_rms_sq = float(np.mean(sub_slice * sub_slice))
-                sub_rms_db = (10.0 * math.log10(sub_rms_sq)) if sub_rms_sq > 1e-12 else FLOOR_DB
-                # Add +3.01 dB so a sine wave's RMS matches its peak dB reference on the graph
-                sub_level_db = max(sub_rms_db + 3.01, float(future_db[pos:end].max()) - 6.0)
-                t_future = float(future_db[pos:end].max())
+                if sub_idx < n_full_subs:
+                    pk_lin = float(sub_peak_arr[sub_idx])
+                else:
+                    pk_lin = float(np.max(np.abs(in_block[pos:end])))
+                sub_idx += 1
+
+                sub_level_db = (20.0 * math.log10(pk_lin)) if pk_lin > 1e-6 else FLOOR_DB
 
                 if sub_level_db >= self._boost_det_db:
-                    det_alpha = 1.0 - math.exp(-dt_ms / 5.0)
+                    det_alpha = 1.0 - math.exp(-dt_ms / BOOST_DET_ATTACK_MS)
                 else:
-                    det_alpha = 1.0 - math.exp(-dt_ms / 60.0)
+                    det_alpha = 1.0 - math.exp(-dt_ms / BOOST_DET_RELEASE_MS)
                 self._boost_det_db += det_alpha * (sub_level_db - self._boost_det_db)
 
-                if (
-                    not boost_enabled
-                    or t_future >= dsp_floor_db
-                    or self._current_gr_db > 0.5
-                    or self._boost_det_db <= dsp_gate_low_db
-                ):
+                if not boost_enabled or self._boost_det_db <= dsp_gate_low_db:
                     desired_boost = 0.0
                 else:
-                    if self._boost_det_db < dsp_gate_high_db:
-                        gt = (self._boost_det_db - dsp_gate_low_db) / gate_span
-                        gate_w = gt * gt * (3.0 - 2.0 * gt)
+                    # Continuous shortage smoothly tapers to 0.0 dB at dsp_floor_db (ZERO binary cliff!)
+                    shortage = dsp_floor_db - self._boost_det_db
+                    if shortage <= 0.0:
+                        desired_boost = 0.0
                     else:
-                        gate_w = 1.0
-                    shortage = max(0.0, dsp_floor_db - self._boost_det_db)
-                    desired_boost = min(MAX_BOOST_DB, shortage * UPWARD_SLOPE * gate_w)
-                    max_safe = max(0.0, dsp_ceiling_db - t_future)
-                    if desired_boost > max_safe:
-                        desired_boost = max_safe
+                        if self._boost_det_db < dsp_gate_high_db:
+                            gt = (self._boost_det_db - dsp_gate_low_db) / gate_span
+                            gate_w = gt * gt * (3.0 - 2.0 * gt)
+                        else:
+                            gate_w = 1.0
+                        desired_boost = min(MAX_BOOST_DB, shortage * UPWARD_SLOPE * gate_w)
+
+                # Smoothly duck boost while brickwall limiter is actively clamping gunfire (zero cliff!)
+                if self._current_gr_db > 0.0:
+                    gr_fade = max(0.0, 1.0 - self._current_gr_db / 3.0)
+                    desired_boost *= gr_fade
 
                 if desired_boost >= self._current_boost_db:
                     b_alpha = 1.0 - math.exp(-dt_ms / BOOST_ATTACK_MS)
@@ -429,29 +441,49 @@ class BrickwallDspProcessor:
                 boost_env[pos:end] = prev_boost + (self._current_boost_db - prev_boost) * ramp
                 prev_boost = self._current_boost_db
                 pos = end
+
+            boost_gains = self._boost_gains[:n]
+            np.multiply(boost_env, 0.05, out=boost_gains)
+            np.power(10.0, boost_gains, out=boost_gains)
+            boosted_in = self._boosted_in[:n]
+            np.multiply(in_block, boost_gains[:, None], out=boosted_in)
+            if compute_telemetry:
+                max_boost_block = float(np.max(boost_env))
+            stage2_in = boosted_in
         else:
-            boost_env.fill(0.0)
+            stage2_in = in_block
+
+        # ------------------------------------------------------------------
+        # STAGE 2: Exact 5.0ms Lookahead + 2.5ms FIR Mastering Brickwall Limiter
+        # ------------------------------------------------------------------
+        full = self._full_buf[: L + n]
+        full[:L] = self._delay_buf
+        full[L : L + n] = stage2_in
+        y_dry = full[:n]
+        self._delay_buf[:] = full[n : n + L]
+
+        full_abs = self._full_abs[: L + n]
+        abs_tmp = self._abs_tmp[: L + n]
+        np.abs(full[:, 0], out=full_abs)
+        np.abs(full[:, 1], out=abs_tmp)
+        np.maximum(full_abs, abs_tmp, out=full_abs)
+
+        win = np.lib.stride_tricks.sliding_window_view(full_abs, L + 1)
+        future_db = self._future_db[:n]
+        np.max(win, axis=1, out=future_db)
+        np.maximum(future_db, 1e-6, out=future_db)
+        np.log10(future_db, out=future_db)
+        future_db *= 20.0
 
         slope = 1.0 if cfg.ratio >= 50.0 else max(0.0, 1.0 - (1.0 / max(1.0, cfg.ratio)))
         target_gr = self._target_gr[:n]
-        if has_boost:
-            curr_db = self._curr_db[:n]
-            np.maximum(full_abs[:n], 1e-6, out=curr_db)
-            np.log10(curr_db, out=curr_db)
-            curr_db *= 20.0
-            curr_db += boost_env
-            np.maximum(future_db, curr_db, out=target_gr)
-            np.subtract(target_gr, dsp_ceiling_db, out=target_gr)
-        else:
-            np.subtract(future_db, dsp_ceiling_db, out=target_gr)
+        np.subtract(future_db, dsp_ceiling_db, out=target_gr)
         np.maximum(target_gr, 0.0, out=target_gr)
         if slope < 1.0:
             target_gr *= slope
         np.minimum(target_gr, 80.0, out=target_gr)
 
         # 2. Instant Peak-Hold + Smooth Exponential Release (pre-smoothing stage)
-        #    Attack is instant HERE so the 2.5ms FIR moving-average below creates a 100% linear,
-        #    zero-distortion pre-ramp that finishes 2.5ms BEFORE the transient reaches y_dry!
         env_raw = self._env_raw[:n]
         prev_gr = self._current_gr_db
         hold_ms = cfg.hold_ms
@@ -478,7 +510,6 @@ class BrickwallDspProcessor:
                         self._current_gr_db = 0.0
 
             if self._current_gr_db >= prev_gr:
-                # Hold instantaneous peak across this sub-block so FIR smoother gets exact full height
                 env_raw[pos:end] = self._current_gr_db
             else:
                 ramp = self._unit_ramps[sub_len]
@@ -501,17 +532,13 @@ class BrickwallDspProcessor:
         else:
             gr_smooth = env_raw
 
-        # 4. Apply combined stereo-linked smooth gain (upward boost - downward limiting)
+        # 4. Apply stereo-linked smooth limiting gain
         gains = self._gains[:n]
-        if has_boost:
-            np.subtract(boost_env, gr_smooth, out=gains)
-            gains *= 0.05
-        else:
-            np.multiply(gr_smooth, -0.05, out=gains)
+        np.multiply(gr_smooth, -0.05, out=gains)
         np.power(10.0, gains, out=gains)
         np.multiply(y_dry, gains[:, None], out=y_out)
 
-        # 5. Mathematical safety net (only engages on floating-point rounding epsilon; normally 0 samples!)
+        # 5. Mathematical safety net (only engages on floating-point rounding epsilon; 0 samples normally!)
         if cfg.ratio >= 50.0:
             out_abs = self._out_abs[:n]
             tmp_r = self._abs_tmp[:n]
@@ -527,7 +554,6 @@ class BrickwallDspProcessor:
             return (y_out, FLOOR_DB, FLOOR_DB, 0.0, 0.0)
 
         max_gr_block = float(np.max(gr_smooth))
-        max_boost_block = float(np.max(boost_env)) if has_boost else 0.0
         out_peak_lin = float(np.max(np.abs(y_out)))
         out_db = max(FLOOR_DB, 20.0 * math.log10(out_peak_lin) + headset_offset_db) if out_peak_lin > 1e-6 else FLOOR_DB
         return (y_out, in_db, out_db, max_gr_block, max_boost_block)
@@ -814,7 +840,7 @@ class LimiterEngine:
                         vbcable_missing=self._vbcable_missing,
                     )
 
-                wait_sec = 0.033 if self._graph_active else VOL_POLL_SEC
+                wait_sec = 0.050 if self._graph_active else VOL_POLL_SEC
                 self._wakeup_event.wait(timeout=wait_sec)
                 self._wakeup_event.clear()
         finally:

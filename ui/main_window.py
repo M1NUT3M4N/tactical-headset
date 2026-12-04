@@ -1,4 +1,4 @@
-"""Main PySide6 window for Peltor ComTac VI v0.5 (Brickwall Limiter + Quiet-Sound Boost)."""
+"""Main PySide6 window for Peltor ComTac VI v0.6 (Pre-Lookahead Boost + Ultra-Low-CPU Graph)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 import webbrowser
 
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QFontDatabase, QIcon, QPixmap
+from PySide6.QtGui import QCloseEvent, QColor, QFontDatabase, QIcon, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -140,7 +140,7 @@ class ElidedLabel(QLabel):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Peltor ComTac VI v0.5")
+        self.setWindowTitle("Peltor ComTac VI v0.6")
         self.setMinimumSize(620, 380)
         self.resize(780, 455)
 
@@ -151,8 +151,12 @@ class MainWindow(QMainWindow):
         self._settings: LimiterSettings = load_settings()
         self._engine = LimiterEngine(self._settings)
         self._updating_ui = False
-        self._last_limiting_prop: bool = False
-        self._last_boosting_prop: bool = False
+        self._status_state: str = "idle"
+        self._tick_counter: int = 0
+
+        self._col_status_idle = "color: #8f9a8c; font-weight: 500; background: transparent;"
+        self._col_status_lim = "color: #e26d5a; font-weight: 600; background: transparent;"
+        self._col_status_boost = "color: #5ab8c9; font-weight: 600; background: transparent;"
 
         # Pre-rendered vector SVG icons
         self._ico_power_on = render_svg_icon("power", "#9be390", 15)
@@ -170,9 +174,9 @@ class MainWindow(QMainWindow):
         self._save_timer.setInterval(350)
         self._save_timer.timeout.connect(self._persist_settings)
 
-        # 30 FPS telemetry timer (completely stopped when user turns off the graph)
+        # 20 FPS telemetry timer (manual ON/OFF only; never auto-pauses when unfocused)
         self._ui_timer = QTimer(self)
-        self._ui_timer.setInterval(33)
+        self._ui_timer.setInterval(50)
         self._ui_timer.timeout.connect(self._on_telemetry_tick)
 
         self._build_ui()
@@ -224,7 +228,7 @@ class MainWindow(QMainWindow):
         title_top.setSpacing(7)
         lbl_title = QLabel("PELTOR ComTac VI")
         lbl_title.setObjectName("TitleLabel")
-        lbl_ver = QLabel("v0.5")
+        lbl_ver = QLabel("v0.6")
         lbl_ver.setObjectName("VersionLabel")
         title_top.addWidget(lbl_title)
         title_top.addWidget(lbl_ver, alignment=Qt.AlignBottom)
@@ -377,7 +381,7 @@ class MainWindow(QMainWindow):
         mode_row.addSpacing(8)
         self.lbl_status_hint = ElidedLabel("보호 작동 중", min_width=120)
         self.lbl_status_hint.setObjectName("StatusText")
-        self.lbl_status_hint.setProperty("limiting", False)
+        self.lbl_status_hint.setStyleSheet(self._col_status_idle)
         self.lbl_status_hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         mode_row.addWidget(self.lbl_status_hint, stretch=1)
 
@@ -523,14 +527,17 @@ class MainWindow(QMainWindow):
             pass
 
     def _set_status_style(self, is_lim: bool, is_boost: bool = False) -> None:
-        changed = (is_lim != self._last_limiting_prop) or (is_boost != self._last_boosting_prop)
-        if changed:
-            self._last_limiting_prop = is_lim
-            self._last_boosting_prop = is_boost
-            self.lbl_status_hint.setProperty("limiting", is_lim)
-            self.lbl_status_hint.setProperty("boosting", is_boost and not is_lim)
-            self.lbl_status_hint.style().unpolish(self.lbl_status_hint)
-            self.lbl_status_hint.style().polish(self.lbl_status_hint)
+        state = "lim" if is_lim else ("boost" if is_boost else "idle")
+        if state == self._status_state:
+            return
+        self._status_state = state
+        # Leaf-widget local stylesheet swap (only on state transition at <=5Hz, zero full-window unpolish!)
+        css = (
+            self._col_status_lim
+            if state == "lim"
+            else (self._col_status_boost if state == "boost" else self._col_status_idle)
+        )
+        self.lbl_status_hint.setStyleSheet(css)
 
     def _apply_graph_mode(self, enabled: bool) -> None:
         self._engine.set_graph_active(enabled)
@@ -635,14 +642,12 @@ class MainWindow(QMainWindow):
             self.show()
 
     # ------------------------------------------------------------------
-    # 30 FPS Telemetry Update (runs ONLY when graph is manually ON)
+    # 20 FPS Telemetry Update (manual ON/OFF only; stays live while gaming)
     # ------------------------------------------------------------------
     def _on_telemetry_tick(self) -> None:
         if not self._settings.graph_enabled:
             return
         if self.isMinimized() or not self.isVisible():
-            return
-        if not self.isActiveWindow() and not self._settings.always_on_top:
             return
 
         t = self._engine.get_telemetry()
@@ -652,20 +657,23 @@ class MainWindow(QMainWindow):
 
         self.graph_widget.push_sample(t.input_db, t.output_db, t.gain_reduction_db, t.limiter_active)
 
-        is_lim = bool(not t.standby_reason and t.is_limiting)
-        is_boost = bool(not t.standby_reason and not is_lim and t.is_boosting)
-        self._set_status_style(is_lim, is_boost)
+        # Update status label text at 5 Hz (every 4th frame) to eliminate per-frame layout work
+        self._tick_counter = (self._tick_counter + 1) & 3
+        if self._tick_counter == 0 or t.standby_reason:
+            is_lim = bool(not t.standby_reason and t.is_limiting)
+            is_boost = bool(not t.standby_reason and not is_lim and t.is_boosting)
+            self._set_status_style(is_lim, is_boost)
 
-        if t.standby_reason:
-            self.lbl_status_hint.setText(t.standby_reason)
-        elif is_lim:
-            self.lbl_status_hint.setText(f"차단 중 (-{t.gain_reduction_db:.1f} dB)")
-        elif is_boost:
-            self.lbl_status_hint.setText(f"증폭 중 (+{t.boost_db:.1f} dB)")
-        else:
-            self.lbl_status_hint.setText("보호 작동 중")
+            if t.standby_reason:
+                self.lbl_status_hint.setText(t.standby_reason)
+            elif is_lim:
+                self.lbl_status_hint.setText(f"차단 중 (-{t.gain_reduction_db:.1f} dB)")
+            elif is_boost:
+                self.lbl_status_hint.setText(f"증폭 중 (+{t.boost_db:.1f} dB)")
+            else:
+                self.lbl_status_hint.setText("보호 작동 중")
 
-        self.lbl_device_badge.setText(t.device_name)
+            self.lbl_device_badge.setText(t.device_name)
 
     # ------------------------------------------------------------------
     # Clean Shutdown

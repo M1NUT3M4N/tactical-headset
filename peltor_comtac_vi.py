@@ -1,4 +1,4 @@
-"""Entry point for Peltor ComTac VI v0.5."""
+"""Entry point for Peltor ComTac VI v0.6."""
 
 from __future__ import annotations
 
@@ -39,12 +39,12 @@ def _acquire_single_instance_mutex() -> int | None:
 
 def main() -> int:
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Utility.Peltor.ComTacVI.05")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Utility.Peltor.ComTacVI.06")
     except Exception:
         pass
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Peltor ComTac VI v0.5")
+    app.setApplicationName("Peltor ComTac VI v0.6")
     load_bundled_fonts()
     app.setFont(QFont("Pretendard", 9))
     app.setWindowIcon(load_headset_icon())
@@ -53,7 +53,7 @@ def main() -> int:
     if mutex == 0:
         QMessageBox.information(
             None,
-            "Peltor ComTac VI v0.5",
+            "Peltor ComTac VI v0.6",
             "이미 실행 중입니다.",
         )
         return 0
