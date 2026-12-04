@@ -1,18 +1,22 @@
-# Peltor ComTac VI (v0.6)
+# Peltor ComTac VI (v0.7)
 
 **Active Hearing Defender for Windows**
 
-실시간 **5ms 선행예측(Lookahead) 마스터링 브릭월 리미터**와 **피크 엔벨로프 작은 소리 증폭(Upward Compression)**을 하나로 통합한 Windows용 데시벨 보호 유틸리티입니다.
+실시간 **5ms 선행예측(Lookahead) 마스터링 브릭월 리미터**, **피크 엔벨로프 작은 소리 증폭(Upward Compression)**, **수류탄/섬광탄 이명(삐 소리) 자동 노치 억제**를 하나로 통합한 Windows용 데시벨 보호 유틸리티입니다.
 
-발소리 같은 작은 소리는 거리감을 유지한 채 또렷하게 끌어올리고, 총성이나 수류탄 같은 갑작스러운 폭음은 **0.000 dB 오버슈트**로 설정한 상한선 이하에서 완벽히 차단합니다.
+발소리 같은 작은 소리는 거리감을 유지한 채 또렷하게 끌어올리고, 총성이나 수류탄 같은 갑작스러운 폭음은 **0.000 dB 오버슈트**로 차단하며, 피격 후 이어지는 고주파 이명(삐 소리)까지 실시간으로 추적해 `-42 dB` 억제합니다.
 
-![Peltor ComTac VI v0.6 Preview](docs/preview.png)
+![Peltor ComTac VI v0.7 Preview](docs/preview.png)
 
 ## 주요 기능
 
 - **5ms Lookahead + 2.5ms FIR 브릭월 리미터**
   - 큰 소리가 출력에 도달하기 5ms 전에 먼저 감지해 2.5ms 선형 램프로 부드럽게 감쇠합니다.
   - 디지털 하드 클리핑(파형 찌그러짐) 없이 `0.000 dB` 오버슈트로 폭음을 차단합니다.
+- **수류탄/섬광탄 이명(삐 소리) 자동 노치 억제 (Adaptive Tinnitus Guard)**
+  - `2.2 kHz ~ 15.0 kHz` 대역에서 주변 스펙트럼 대비 `+28 dB` 이상 돌출된 순음(예: 배틀그라운드 수류탄 `10.7 kHz -> 10.1 kHz` 이명)을 실시간 추적해 2단 바이쿼드 노치 필터로 최대 `-42 dB` 억제합니다.
+  - 증폭 단계 앞단에서 동작하므로 이명 소리가 증폭되지 않으며, 발소리/음성 대역(`200 ~ 4000 Hz`)에는 `0.00 dB` 영향 없이 투명하게 통과합니다.
+  - `출력 설정` 옆 V자 노치 아이콘으로 ON/OFF 할 수 있습니다.
 - **피크 엔벨로프 작은 소리 증폭 (Pre-Lookahead Upward Compression)**
   - 그래프의 하늘색 `증폭` 선을 드래그해 `-58 dB ~ -42 dB` 구간의 작은 발소리까지 목표 레벨 근처로 자동 증폭합니다 (최대 `+18 dB`, 거리감 유지).
   - `-66 dB ~ -60 dB` 구간 부드러운 노이즈 게이트로 완전 무음 노이즈는 증폭하지 않으며, 30ms 수준의 짧은 발소리도 빠르게 감지해 끌어올립니다.
@@ -25,7 +29,7 @@
 ## 사용 방법
 
 1. 공식 디지털 서명 무료 가상 오디오 드라이버 **[VB-CABLE](https://vb-audio.com/Cable/)** 을 1회 설치합니다.
-2. [Releases](https://github.com/M1NUT3M4N/peltor-comtac-vi/releases)에서 `Peltor_ComTac_VI_v0.6.exe`를 다운로드해 실행합니다.
+2. [Releases](https://github.com/M1NUT3M4N/peltor-comtac-vi/releases)에서 `Peltor_ComTac_VI_v0.7.exe`를 다운로드해 실행합니다.
 3. 앱의 `출력 설정` 옆 **볼륨믹서 아이콘**을 눌러 Windows 볼륨믹서를 엽니다.
 4. 소리를 제한할 게임(앱)의 출력 장치를 **`CABLE Input(VB-Audio Virtual Cable)`** 으로 지정합니다 (입력 장치는 기본값 유지).
 5. 그래프에서 노란 선(`상한`)과 하늘 선(`증폭`)을 드래그하거나 마우스 휠로 원하는 dB에 맞춥니다.
@@ -53,7 +57,7 @@ python -m venv .venv
 .\.venv\Scripts\pip install pyinstaller
 .\build_exe.bat
 ```
-빌드가 완료되면 `dist\Peltor_ComTac_VI_v0.6.exe`가 생성됩니다.
+빌드가 완료되면 `dist\Peltor_ComTac_VI_v0.7.exe`가 생성됩니다.
 
 ## 프로젝트 구조
 
@@ -62,14 +66,14 @@ python -m venv .venv
 ├── peltor_comtac_vi.py         # 앱 진입점 및 단일 인스턴스 뮤텍스
 ├── config.py                   # 포터블 JSON 설정 로드/저장
 ├── device_router.py            # Windows Core Audio 장치 감지 및 볼륨 조회
-├── dsp_limiter.py              # 5ms Lookahead 브릭월 + 피크 업워드 컴프레션 DSP 엔진
+├── dsp_limiter.py              # 브릭월 + 피크 업워드 증폭 + 이명 노치 DSP 엔진
 ├── ui/
 │   ├── main_window.py          # 메인 PySide6 윈도우
 │   ├── graph_widget.py         # 초저부하 dB 오실로스코프 및 상한/증폭 드래그 위젯
 │   ├── icons.py                # 벡터 SVG 아이콘 렌더러
 │   └── styles.py               # QSS 다크 아키텍처 테마
 ├── assets/                     # 앱 아이콘 및 Pretendard 폰트
-├── Peltor_ComTac_VI_v0.6.spec  # PyInstaller 단일 EXE 빌드 스펙
+├── Peltor_ComTac_VI_v0.7.spec  # PyInstaller 단일 EXE 빌드 스펙
 ├── build_exe.bat               # EXE 빌드 스크립트
 └── requirements.txt
 ```

@@ -1,4 +1,4 @@
-"""Main PySide6 window for Peltor ComTac VI v0.6 (Pre-Lookahead Boost + Ultra-Low-CPU Graph)."""
+"""Main PySide6 window for Peltor ComTac VI v0.7 (Brickwall + Boost + Tinnitus Guard)."""
 
 from __future__ import annotations
 
@@ -140,7 +140,7 @@ class ElidedLabel(QLabel):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Peltor ComTac VI v0.6")
+        self.setWindowTitle("Peltor ComTac VI v0.7")
         self.setMinimumSize(620, 380)
         self.resize(780, 455)
 
@@ -157,6 +157,7 @@ class MainWindow(QMainWindow):
         self._col_status_idle = "color: #8f9a8c; font-weight: 500; background: transparent;"
         self._col_status_lim = "color: #e26d5a; font-weight: 600; background: transparent;"
         self._col_status_boost = "color: #5ab8c9; font-weight: 600; background: transparent;"
+        self._col_status_notch = "color: #d8b272; font-weight: 600; background: transparent;"
 
         # Pre-rendered vector SVG icons
         self._ico_power_on = render_svg_icon("power", "#9be390", 15)
@@ -165,6 +166,8 @@ class MainWindow(QMainWindow):
         self._ico_pin_on = render_svg_icon("pin", "#d8b272", 14)
         self._ico_wave_on = render_svg_icon("wave", "#d8b272", 15)
         self._ico_wave_off = render_svg_icon("wave_off", "#859082", 15)
+        self._ico_notch_on = render_svg_icon("notch", "#d8b272", 15)
+        self._ico_notch_off = render_svg_icon("notch_off", "#859082", 15)
         self._ico_refresh = render_svg_icon("refresh", "#c5cdc2", 14)
         self._ico_sliders = render_svg_icon("sliders", "#c5cdc2", 14)
         self._ico_help = render_svg_icon("help", "#95a092", 15)
@@ -228,7 +231,7 @@ class MainWindow(QMainWindow):
         title_top.setSpacing(7)
         lbl_title = QLabel("PELTOR ComTac VI")
         lbl_title.setObjectName("TitleLabel")
-        lbl_ver = QLabel("v0.6")
+        lbl_ver = QLabel("v0.7")
         lbl_ver.setObjectName("VersionLabel")
         title_top.addWidget(lbl_title)
         title_top.addWidget(lbl_ver, alignment=Qt.AlignBottom)
@@ -357,6 +360,17 @@ class MainWindow(QMainWindow):
         self.btn_open_mixer.clicked.connect(self._open_windows_app_mixer)
         mode_row.addWidget(self.btn_open_mixer)
 
+        self.btn_tinnitus = QPushButton("")
+        self.btn_tinnitus.setObjectName("IconBtn")
+        self.btn_tinnitus.setFixedSize(28, 28)
+        self.btn_tinnitus.setIcon(self._ico_notch_on)
+        self.btn_tinnitus.setIconSize(QSize(15, 15))
+        self.btn_tinnitus.setToolTip("수류탄/섬광탄 이명(삐 소리) 자동 억제 켜짐 (클릭하여 끄기)")
+        self.btn_tinnitus.setCheckable(True)
+        self.btn_tinnitus.setCursor(Qt.PointingHandCursor)
+        self.btn_tinnitus.toggled.connect(self._on_tinnitus_toggled)
+        mode_row.addWidget(self.btn_tinnitus)
+
         guide_tooltip = (
             "<b>수동 연결 안내</b><br>"
             "1. 볼륨믹서 아이콘을 눌러 Windows 볼륨믹서를 여세요.<br>"
@@ -364,9 +378,9 @@ class MainWindow(QMainWindow):
             "<b>CABLE Input(VB-Audio Virtual Cable)</b>으로 지정하세요.<br>"
             "3. 입력 장치(마이크)는 기본값을 유지하고, 이 앱을 종료할 때는 "
             "출력 장치를 <b>기본값</b>으로 되돌려주세요.<br><br>"
-            "<b>그래프 조작</b><br>"
-            "노란 선(상한)으로 총성 등 큰 소리를 차단하고, 하늘 선(증폭)을 위로 끌어올려 "
-            "발소리 같은 작은 소리를 증폭할 수 있습니다 (-60 dB로 내리면 증폭 꺼짐)."
+            "<b>그래프 및 이명 억제</b><br>"
+            "노란 선(상한)으로 폭음을 차단하고, 하늘 선(증폭)을 끌어올려 발소리를 증폭합니다 (-60 dB는 증폭 OFF).<br>"
+            "V자 노치 아이콘을 켜두면 수류탄/섬광탄의 고주파 삐 소리(2.2 ~ 15 kHz)를 자동 감지해 -42 dB 억제합니다."
         )
         self.btn_help = QPushButton("")
         self.btn_help.setObjectName("HelpBtn")
@@ -505,6 +519,14 @@ class MainWindow(QMainWindow):
             "실시간 그래프 끄기 (게임 성능 최적화)" if s.graph_enabled else "실시간 그래프 켜기"
         )
 
+        self.btn_tinnitus.setChecked(s.tinnitus_guard)
+        self.btn_tinnitus.setIcon(self._ico_notch_on if s.tinnitus_guard else self._ico_notch_off)
+        self.btn_tinnitus.setToolTip(
+            "수류탄/섬광탄 이명(삐 소리) 자동 억제 켜짐 (클릭하여 끄기)"
+            if s.tinnitus_guard
+            else "이명 자동 억제 꺼짐 (클릭하여 켜기)"
+        )
+
         self.btn_pin.setChecked(s.always_on_top)
         self.btn_pin.setIcon(self._ico_pin_on if s.always_on_top else self._ico_pin_off)
         self.btn_pin.setToolTip("항상 위 고정 중 (클릭하여 해제)" if s.always_on_top else "항상 위 고정")
@@ -526,8 +548,8 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    def _set_status_style(self, is_lim: bool, is_boost: bool = False) -> None:
-        state = "lim" if is_lim else ("boost" if is_boost else "idle")
+    def _set_status_style(self, is_lim: bool, is_boost: bool = False, is_notch: bool = False) -> None:
+        state = "lim" if is_lim else ("notch" if is_notch else ("boost" if is_boost else "idle"))
         if state == self._status_state:
             return
         self._status_state = state
@@ -535,7 +557,11 @@ class MainWindow(QMainWindow):
         css = (
             self._col_status_lim
             if state == "lim"
-            else (self._col_status_boost if state == "boost" else self._col_status_idle)
+            else (
+                self._col_status_notch
+                if state == "notch"
+                else (self._col_status_boost if state == "boost" else self._col_status_idle)
+            )
         )
         self.lbl_status_hint.setStyleSheet(css)
 
@@ -586,6 +612,18 @@ class MainWindow(QMainWindow):
             "실시간 그래프 끄기 (게임 성능 최적화)" if checked else "실시간 그래프 켜기"
         )
         self._apply_graph_mode(checked)
+        self._push_settings()
+
+    def _on_tinnitus_toggled(self, checked: bool) -> None:
+        if self._updating_ui:
+            return
+        self._settings.tinnitus_guard = checked
+        self.btn_tinnitus.setIcon(self._ico_notch_on if checked else self._ico_notch_off)
+        self.btn_tinnitus.setToolTip(
+            "수류탄/섬광탄 이명(삐 소리) 자동 억제 켜짐 (클릭하여 끄기)"
+            if checked
+            else "이명 자동 억제 꺼짐 (클릭하여 켜기)"
+        )
         self._push_settings()
 
     def _on_ceiling_dragged(self, db: float) -> None:
@@ -661,13 +699,16 @@ class MainWindow(QMainWindow):
         self._tick_counter = (self._tick_counter + 1) & 3
         if self._tick_counter == 0 or t.standby_reason:
             is_lim = bool(not t.standby_reason and t.is_limiting)
-            is_boost = bool(not t.standby_reason and not is_lim and t.is_boosting)
-            self._set_status_style(is_lim, is_boost)
+            is_notch = bool(not t.standby_reason and not is_lim and t.is_notching)
+            is_boost = bool(not t.standby_reason and not is_lim and not is_notch and t.is_boosting)
+            self._set_status_style(is_lim, is_boost, is_notch)
 
             if t.standby_reason:
                 self.lbl_status_hint.setText(t.standby_reason)
             elif is_lim:
                 self.lbl_status_hint.setText(f"차단 중 (-{t.gain_reduction_db:.1f} dB)")
+            elif is_notch:
+                self.lbl_status_hint.setText(f"이명 억제 중 ({t.tinnitus_freq_hz / 1000.0:.1f} kHz)")
             elif is_boost:
                 self.lbl_status_hint.setText(f"증폭 중 (+{t.boost_db:.1f} dB)")
             else:

@@ -1,4 +1,4 @@
-"""Flat architectural pro-audio QSS theme for Peltor ComTac VI v0.6.
+"""Flat architectural pro-audio QSS theme for Peltor ComTac VI v0.7.
 
 Design rules:
 - Pretendard typography throughout

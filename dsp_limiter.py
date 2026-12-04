@@ -234,15 +234,222 @@ class TelemetrySnapshot:
     output_db: float = FLOOR_DB
     gain_reduction_db: float = 0.0
     boost_db: float = 0.0
+    tinnitus_cut_db: float = 0.0
+    tinnitus_freq_hz: float = 0.0
     ceiling_db: float = -18.0
     floor_db: float = BOOST_OFF_DB
     is_limiting: bool = False
     is_boosting: bool = False
+    is_notching: bool = False
     device_name: str = "감지 중"
     limiter_active: bool = True
     standby_reason: str = ""
     dsp_ready: bool = False
     vbcable_missing: bool = False
+
+
+class AdaptiveTinnitusNotch:
+    """Zero-latency dynamic 2-stage biquad notch suppressor for grenade/flashbang ringing ('삐---').
+
+    Detects narrowband pure-tone peaks in 2.2 kHz .. 15.0 kHz with >= +28 dB local prominence
+    (e.g., PUBG grenade 10.7 -> 10.1 kHz ring has +45..+61 dB prominence; normal game audio has +5..+14 dB).
+    Runs BEFORE upward boost so ringing is attenuated by up to -42 dB and never amplified.
+    """
+
+    def __init__(self, sample_rate: int = 48000) -> None:
+        self.sr = max(8000, int(sample_rate))
+        self._fft_n = 1024
+        self._ring = np.zeros(self._fft_n, dtype=np.float32)
+        self._hann = np.hanning(self._fft_n).astype(np.float32)
+        freqs = np.fft.rfftfreq(self._fft_n, 1.0 / self.sr)
+        self._lo_bin = int(np.searchsorted(freqs, 2200.0))
+        self._hi_bin = int(np.searchsorted(freqs, 15000.0))
+
+        self._fft_tick = 0
+        self._last_found: Tuple[bool, float, float] = (False, 0.0, 0.0)
+        self._active_freq: float = 10100.0
+        self._depth_db: float = 0.0
+        self._detect_streak: int = 0
+        self._hold_ms: float = 0.0
+
+        self._z1_a = [0.0, 0.0]
+        self._z2_a = [0.0, 0.0]
+        self._z1_b = [0.0, 0.0]
+        self._z2_b = [0.0, 0.0]
+        self._last_f = -1.0
+        self._last_g = 0.0
+        self._b0 = 1.0
+        self._b1 = 0.0
+        self._b2 = 0.0
+        self._a1 = 0.0
+        self._a2 = 0.0
+
+    def reset(self) -> None:
+        self._ring.fill(0.0)
+        self._fft_tick = 0
+        self._last_found = (False, 0.0, 0.0)
+        self._depth_db = 0.0
+        self._detect_streak = 0
+        self._hold_ms = 0.0
+        self._z1_a = [0.0, 0.0]
+        self._z2_a = [0.0, 0.0]
+        self._z1_b = [0.0, 0.0]
+        self._z2_b = [0.0, 0.0]
+
+    def _update_biquad_coeffs(self, freq_hz: float, gain_db: float, q: float = 7.0) -> None:
+        half_db = gain_db * 0.5
+        if abs(freq_hz - self._last_f) < 5.0 and abs(half_db - self._last_g) < 0.2:
+            return
+        self._last_f = freq_hz
+        self._last_g = half_db
+        A = 10.0 ** (half_db / 40.0)
+        w0 = 2.0 * math.pi * max(500.0, min(self.sr * 0.45, freq_hz)) / self.sr
+        cos_w0 = math.cos(w0)
+        alpha = math.sin(w0) / (2.0 * q)
+
+        b0 = 1.0 + alpha * A
+        b1 = -2.0 * cos_w0
+        b2 = 1.0 - alpha * A
+        a0 = 1.0 + alpha / A
+        a1 = -2.0 * cos_w0
+        a2 = 1.0 - alpha / A
+
+        inv_a0 = 1.0 / a0
+        self._b0 = b0 * inv_a0
+        self._b1 = b1 * inv_a0
+        self._b2 = b2 * inv_a0
+        self._a1 = a1 * inv_a0
+        self._a2 = a2 * inv_a0
+
+    def _detect_tone(self, mono_block: np.ndarray) -> Tuple[bool, float, float]:
+        n = len(mono_block)
+        if n >= self._fft_n:
+            self._ring[:] = mono_block[-self._fft_n :]
+        else:
+            self._ring[:-n] = self._ring[n:]
+            self._ring[-n:] = mono_block
+
+        self._fft_tick ^= 1
+        if self._fft_tick == 1:
+            return self._last_found
+
+        mag = np.abs(np.fft.rfft(self._ring * self._hann))
+        band = mag[self._lo_bin : self._hi_bin]
+        if band.size < 16:
+            self._last_found = (False, 0.0, 0.0)
+            return self._last_found
+
+        idx = int(np.argmax(band))
+        pk = float(band[idx])
+        if pk < 5e-4 * (self._fft_n * 0.25):
+            self._last_found = (False, 0.0, 0.0)
+            return self._last_found
+
+        lo1, hi1 = max(0, idx - 14), max(0, idx - 3)
+        lo2, hi2 = min(band.size, idx + 4), min(band.size, idx + 15)
+        neighbors = np.concatenate([band[lo1:hi1], band[lo2:hi2]])
+        if neighbors.size == 0:
+            self._last_found = (False, 0.0, 0.0)
+            return self._last_found
+
+        med = float(np.median(neighbors))
+        prom_db = 20.0 * math.log10((pk + 1e-12) / (med + 1e-12))
+        if prom_db < 28.0:
+            self._last_found = (False, 0.0, prom_db)
+            return self._last_found
+
+        g_idx = self._lo_bin + idx
+        if 0 < idx < band.size - 1:
+            y0 = math.log(float(band[idx - 1]) + 1e-12)
+            y1 = math.log(pk + 1e-12)
+            y2 = math.log(float(band[idx + 1]) + 1e-12)
+            denom = y0 - 2.0 * y1 + y2
+            delta = max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom)) if abs(denom) > 1e-9 else 0.0
+        else:
+            delta = 0.0
+
+        self._last_found = (True, (g_idx + delta) * (self.sr / self._fft_n), prom_db)
+        return self._last_found
+
+    @staticmethod
+    def _apply_biquad_block(
+        x: np.ndarray,
+        b0: float,
+        b1: float,
+        b2: float,
+        a1: float,
+        a2: float,
+        z1: List[float],
+        z2: List[float],
+    ) -> np.ndarray:
+        out = np.empty_like(x)
+        z1_l, z1_r = z1[0], z1[1]
+        z2_l, z2_r = z2[0], z2[1]
+        xl = x[:, 0].tolist()
+        xr = x[:, 1].tolist()
+        n = len(xl)
+        ol = [0.0] * n
+        or_ = [0.0] * n
+        for i in range(n):
+            sl = xl[i]
+            yl = b0 * sl + z1_l
+            z1_l = b1 * sl - a1 * yl + z2_l
+            z2_l = b2 * sl - a2 * yl
+            ol[i] = yl
+
+            sr = xr[i]
+            yr = b0 * sr + z1_r
+            z1_r = b1 * sr - a1 * yr + z2_r
+            z2_r = b2 * sr - a2 * yr
+            or_[i] = yr
+        z1[0], z1[1] = z1_l, z1_r
+        z2[0], z2[1] = z2_l, z2_r
+        out[:, 0] = ol
+        out[:, 1] = or_
+        return out
+
+    def process_block(self, block: np.ndarray, enabled: bool) -> Tuple[np.ndarray, float, float]:
+        if not enabled:
+            if self._depth_db < 0.0:
+                self.reset()
+            return (block, 0.0, 0.0)
+
+        n = block.shape[0]
+        dt_ms = n * 1000.0 / self.sr
+        mono = 0.5 * (block[:, 0] + block[:, 1])
+        found, hz, _ = self._detect_tone(mono)
+
+        if found:
+            self._detect_streak = min(10, self._detect_streak + 1)
+            if self._detect_streak >= 3:
+                if self._depth_db > -2.0 or abs(hz - self._active_freq) > 400.0:
+                    self._active_freq = hz
+                else:
+                    self._active_freq += 0.35 * (hz - self._active_freq)
+                self._hold_ms = 220.0
+                target_depth = -42.0
+            else:
+                target_depth = 0.0
+        else:
+            self._detect_streak = 0
+            if self._hold_ms > 0.0:
+                self._hold_ms = max(0.0, self._hold_ms - dt_ms)
+                target_depth = -42.0 if self._depth_db < -1.0 else 0.0
+            else:
+                target_depth = 0.0
+
+        alpha = 1.0 - math.exp(-dt_ms / (12.0 if target_depth < self._depth_db else 80.0))
+        self._depth_db += alpha * (target_depth - self._depth_db)
+        if self._depth_db > -0.15 and target_depth == 0.0:
+            self._depth_db = 0.0
+
+        if self._depth_db >= -0.15:
+            return (block, 0.0, 0.0)
+
+        self._update_biquad_coeffs(self._active_freq, self._depth_db, q=7.0)
+        y = self._apply_biquad_block(block, self._b0, self._b1, self._b2, self._a1, self._a2, self._z1_a, self._z2_a)
+        y = self._apply_biquad_block(y, self._b0, self._b1, self._b2, self._a1, self._a2, self._z1_b, self._z2_b)
+        return (y, -self._depth_db, self._active_freq)
 
 
 class BrickwallDspProcessor:
@@ -265,6 +472,7 @@ class BrickwallDspProcessor:
         self._hold_remaining_ms: float = 0.0
         self._boost_det_db: float = FLOOR_DB
         self._current_boost_db: float = 0.0
+        self._tinnitus_notch = AdaptiveTinnitusNotch(sample_rate=self.sample_rate)
         self._unit_ramps = {
             k: np.linspace(0.0, 1.0, k, dtype=np.float32) for k in range(1, SUB_STEP + 1)
         }
@@ -299,6 +507,7 @@ class BrickwallDspProcessor:
         self._hold_remaining_ms = 0.0
         self._boost_det_db = FLOOR_DB
         self._current_boost_db = 0.0
+        self._tinnitus_notch.reset()
 
     def process_block(
         self,
@@ -306,10 +515,10 @@ class BrickwallDspProcessor:
         cfg: LimiterSettings,
         headset_offset_db: float = 0.0,
         compute_telemetry: bool = True,
-    ) -> Tuple[np.ndarray, float, float, float, float]:
+    ) -> Tuple[np.ndarray, float, float, float, float, float, float]:
         n = in_block.shape[0]
         if n == 0:
-            return (in_block, FLOOR_DB, FLOOR_DB, 0.0, 0.0)
+            return (in_block, FLOOR_DB, FLOOR_DB, 0.0, 0.0, 0.0, 0.0)
         if n > self._max_block:
             self._alloc_scratch(max(n * 2, self._max_block * 2))
 
@@ -317,10 +526,16 @@ class BrickwallDspProcessor:
         M = self.smooth_samples
         y_out = self._out_buf[:n]
 
+        # STAGE 0: Adaptive Tinnitus Notch (wipes out 2.2-15 kHz grenade/flashbang '삐---' BEFORE boost!)
+        if cfg.enabled and cfg.tinnitus_guard:
+            clean_in, tinnitus_cut_db, tinnitus_freq_hz = self._tinnitus_notch.process_block(in_block, True)
+        else:
+            clean_in, tinnitus_cut_db, tinnitus_freq_hz = self._tinnitus_notch.process_block(in_block, False)
+
         # Track time-aligned dry signal for accurate telemetry (input_db vs output_db)
         dry_full = self._dry_full[: L + n]
         dry_full[:L] = self._dry_delay_buf
-        dry_full[L : L + n] = in_block
+        dry_full[L : L + n] = clean_in
         y_orig_dry = dry_full[:n]
         self._dry_delay_buf[:] = dry_full[n : n + L]
 
@@ -333,12 +548,12 @@ class BrickwallDspProcessor:
             self._delay_buf[:] = dry_full[n : n + L]
             y_out[:] = y_orig_dry
             if not compute_telemetry:
-                return (y_out, FLOOR_DB, FLOOR_DB, 0.0, 0.0)
+                return (y_out, FLOOR_DB, FLOOR_DB, 0.0, 0.0, 0.0, 0.0)
             dry_peak_lin = float(np.max(np.abs(y_orig_dry)))
             in_db = max(FLOOR_DB, 20.0 * math.log10(dry_peak_lin) + headset_offset_db) if dry_peak_lin > 1e-6 else FLOOR_DB
-            return (y_out, in_db, in_db, 0.0, 0.0)
+            return (y_out, in_db, in_db, 0.0, 0.0, 0.0, 0.0)
 
-        in_peak_lin = float(np.max(np.abs(in_block)))
+        in_peak_lin = float(np.max(np.abs(clean_in)))
         orig_peak_lin = float(np.max(np.abs(y_orig_dry)))
         if (
             in_peak_lin < 1e-5
@@ -352,7 +567,7 @@ class BrickwallDspProcessor:
             self._current_boost_db = 0.0
             self._delay_buf.fill(0.0)
             y_out[:] = y_orig_dry
-            return (y_out, FLOOR_DB, FLOOR_DB, 0.0, 0.0)
+            return (y_out, FLOOR_DB, FLOOR_DB, 0.0, 0.0, tinnitus_cut_db, tinnitus_freq_hz)
 
         in_db = (
             max(FLOOR_DB, 20.0 * math.log10(orig_peak_lin) + headset_offset_db)
@@ -382,7 +597,7 @@ class BrickwallDspProcessor:
             # Vectorized sub-block peak computation (1 NumPy op instead of per-slice calls)
             n_full_subs = n // SUB_STEP
             if n_full_subs > 0:
-                reshaped = np.abs(in_block[: n_full_subs * SUB_STEP]).reshape(n_full_subs, SUB_STEP, 2)
+                reshaped = np.abs(clean_in[: n_full_subs * SUB_STEP]).reshape(n_full_subs, SUB_STEP, 2)
                 sub_peak_arr = np.max(reshaped, axis=(1, 2))
             else:
                 sub_peak_arr = ()
@@ -398,7 +613,7 @@ class BrickwallDspProcessor:
                 if sub_idx < n_full_subs:
                     pk_lin = float(sub_peak_arr[sub_idx])
                 else:
-                    pk_lin = float(np.max(np.abs(in_block[pos:end])))
+                    pk_lin = float(np.max(np.abs(clean_in[pos:end])))
                 sub_idx += 1
 
                 sub_level_db = (20.0 * math.log10(pk_lin)) if pk_lin > 1e-6 else FLOOR_DB
@@ -446,12 +661,12 @@ class BrickwallDspProcessor:
             np.multiply(boost_env, 0.05, out=boost_gains)
             np.power(10.0, boost_gains, out=boost_gains)
             boosted_in = self._boosted_in[:n]
-            np.multiply(in_block, boost_gains[:, None], out=boosted_in)
+            np.multiply(clean_in, boost_gains[:, None], out=boosted_in)
             if compute_telemetry:
                 max_boost_block = float(np.max(boost_env))
             stage2_in = boosted_in
         else:
-            stage2_in = in_block
+            stage2_in = clean_in
 
         # ------------------------------------------------------------------
         # STAGE 2: Exact 5.0ms Lookahead + 2.5ms FIR Mastering Brickwall Limiter
@@ -551,12 +766,12 @@ class BrickwallDspProcessor:
                 y_out[over] *= scale[:, None]
 
         if not compute_telemetry:
-            return (y_out, FLOOR_DB, FLOOR_DB, 0.0, 0.0)
+            return (y_out, FLOOR_DB, FLOOR_DB, 0.0, 0.0, 0.0, 0.0)
 
         max_gr_block = float(np.max(gr_smooth))
         out_peak_lin = float(np.max(np.abs(y_out)))
         out_db = max(FLOOR_DB, 20.0 * math.log10(out_peak_lin) + headset_offset_db) if out_peak_lin > 1e-6 else FLOOR_DB
-        return (y_out, in_db, out_db, max_gr_block, max_boost_block)
+        return (y_out, in_db, out_db, max_gr_block, max_boost_block, tinnitus_cut_db, tinnitus_freq_hz)
 
 
 class LimiterEngine:
@@ -599,6 +814,8 @@ class LimiterEngine:
         self._cb_out_db: float = FLOOR_DB
         self._cb_gr_db: float = 0.0
         self._cb_boost_db: float = 0.0
+        self._cb_tinnitus_db: float = 0.0
+        self._cb_tinnitus_hz: float = 0.0
 
         atexit.register(self.stop)
 
@@ -631,6 +848,8 @@ class LimiterEngine:
             self._cb_out_db = FLOOR_DB
             self._cb_gr_db = 0.0
             self._cb_boost_db = 0.0
+            self._cb_tinnitus_db = 0.0
+            self._cb_tinnitus_hz = 0.0
         self._wakeup_event.set()
 
     def get_settings(self) -> LimiterSettings:
@@ -653,7 +872,7 @@ class LimiterEngine:
             cfg = self._settings
 
         want_telemetry = self._graph_active
-        y_out, in_db, out_db, gr_db, boost_db = self._dsp.process_block(
+        y_out, in_db, out_db, gr_db, boost_db, tin_db, tin_hz = self._dsp.process_block(
             indata, cfg, self._headset_offset_db, compute_telemetry=want_telemetry
         )
         self._ring.write(y_out)
@@ -663,6 +882,11 @@ class LimiterEngine:
             self._cb_out_db = max(out_db, self._cb_out_db - 1.5)
             self._cb_gr_db = max(gr_db, self._cb_gr_db - 1.0)
             self._cb_boost_db = max(boost_db, self._cb_boost_db - 1.0)
+            if tin_db > 1.0:
+                self._cb_tinnitus_db = max(tin_db, self._cb_tinnitus_db - 1.5)
+                self._cb_tinnitus_hz = tin_hz
+            else:
+                self._cb_tinnitus_db = max(0.0, self._cb_tinnitus_db - 2.0)
 
     def _output_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
         if self._ring is None:
@@ -811,15 +1035,20 @@ class LimiterEngine:
                     out_db = self._cb_out_db
                     gr_db = self._cb_gr_db
                     boost_db = self._cb_boost_db
+                    tin_db = self._cb_tinnitus_db
+                    tin_hz = self._cb_tinnitus_hz
                     self._cb_in_db = max(FLOOR_DB, self._cb_in_db - 2.5)
                     self._cb_out_db = max(FLOOR_DB, self._cb_out_db - 2.5)
                     self._cb_gr_db = max(0.0, self._cb_gr_db - 1.8)
                     self._cb_boost_db = max(0.0, self._cb_boost_db - 1.8)
+                    self._cb_tinnitus_db = max(0.0, self._cb_tinnitus_db - 3.0)
                 else:
                     in_db = FLOOR_DB
                     out_db = FLOOR_DB
                     gr_db = 0.0
                     boost_db = 0.0
+                    tin_db = 0.0
+                    tin_hz = 0.0
 
                 with self._telemetry_lock:
                     self._telemetry = TelemetrySnapshot(
@@ -827,10 +1056,13 @@ class LimiterEngine:
                         output_db=out_db,
                         gain_reduction_db=gr_db,
                         boost_db=boost_db,
+                        tinnitus_cut_db=tin_db,
+                        tinnitus_freq_hz=tin_hz,
                         ceiling_db=cfg.ceiling_db,
                         floor_db=cfg.floor_db,
                         is_limiting=active and self._graph_active and gr_db > 0.25,
                         is_boosting=active and self._graph_active and boost_db > 0.4,
+                        is_notching=active and self._graph_active and tin_db > 2.0,
                         device_name=self._actual_out_name if self._dsp_ready else (
                             self._real_ep.friendly_name if self._real_ep else "장치 없음"
                         ),

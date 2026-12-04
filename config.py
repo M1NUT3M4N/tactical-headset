@@ -27,6 +27,7 @@ class LimiterSettings:
     ratio: float = 100.0  # >= 50.0 treated as infinity (brickwall)
     always_on_top: bool = False
     graph_enabled: bool = True
+    tinnitus_guard: bool = True
 
     def clamped(self) -> "LimiterSettings":
         self.ceiling_db = max(-50.0, min(0.0, float(self.ceiling_db)))
@@ -34,6 +35,7 @@ class LimiterSettings:
         self.recovery_ms = max(50.0, min(1000.0, float(self.recovery_ms)))
         self.ratio = max(2.0, min(100.0, float(self.ratio)))
         self.graph_enabled = bool(self.graph_enabled)
+        self.tinnitus_guard = bool(self.tinnitus_guard)
         return self
 
     @property
