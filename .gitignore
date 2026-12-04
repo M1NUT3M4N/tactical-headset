@@ -17,4 +17,4 @@ settings.json
 
 # Keep only the active build spec
 *.spec
-!Tactical_Headset_v0.14.spec
+!Tactical_Headset_v0.15.spec

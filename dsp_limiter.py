@@ -27,8 +27,12 @@ from device_router import (
     EndpointInfo,
     EndpointVolumeWatcher,
     find_preferred_real_headset,
+    find_vbcable_capture_endpoint,
     find_vbcable_input_endpoint,
+    is_digital_output_name,
     is_vbcable_name,
+    list_non_vbcable_playback_names,
+    normalize_device_name,
     set_endpoint_volume_scalar,
 )
 
@@ -51,11 +55,51 @@ VOL_POLL_SEC = 1.0
 
 def _extract_hw_tag(name: str) -> str:
     m = re.search(r"\(([^)]+)\)", name or "")
-    return m.group(1).strip().lower() if m else ""
+    return normalize_device_name(m.group(1)) if m else ""
 
 
-def find_wasapi_dsp_devices(target_output_name: str = "") -> Tuple[Optional[int], Optional[int], str, int]:
-    """Find PortAudio WASAPI indices for (CABLE Output input, Physical Headset output, headset_name, sample_rate)."""
+def list_wasapi_output_devices() -> List[str]:
+    """Return active non-VB-CABLE WASAPI output device names (analog/headsets first, digital last)."""
+    try:
+        hostapis = sd.query_hostapis()
+        wasapi_idx = None
+        for i, h in enumerate(hostapis):
+            if "WASAPI" in h["name"].upper():
+                wasapi_idx = i
+                break
+        if wasapi_idx is None:
+            return []
+        devices = sd.query_devices()
+    except Exception:
+        return []
+
+    analog: List[str] = []
+    digital: List[str] = []
+    seen: set[str] = set()
+    for d in devices:
+        if d["hostapi"] != wasapi_idx or d["max_output_channels"] < 2:
+            continue
+        name = str(d["name"] or "").strip()
+        if not name or is_vbcable_name(name):
+            continue
+        key = normalize_device_name(name)
+        if key in seen:
+            continue
+        seen.add(key)
+        if is_digital_output_name(name):
+            digital.append(name)
+        else:
+            analog.append(name)
+    return analog + digital
+
+
+def find_wasapi_dsp_devices(target_output_name: str = "") -> Tuple[Optional[int], Optional[int], str, int, int]:
+    """Find PortAudio WASAPI indices for (CABLE Output, Physical Output, out_name, chosen_sr, out_native_sr).
+
+    Normalizes spaces/parentheses so Core Audio names like '스피커(Realtek USB Audio)' match
+    PortAudio WASAPI names like '스피커 (Realtek USB Audio)' without ever falling back to an
+    unused 'Realtek Digital Output (Realtek USB Audio)' S/PDIF endpoint.
+    """
     hostapis = sd.query_hostapis()
     wasapi_idx = None
     for i, h in enumerate(hostapis):
@@ -63,7 +107,7 @@ def find_wasapi_dsp_devices(target_output_name: str = "") -> Tuple[Optional[int]
             wasapi_idx = i
             break
     if wasapi_idx is None:
-        return (None, None, "WASAPI 없음", 48000)
+        return (None, None, "WASAPI 없음", 48000, 48000)
 
     devices = sd.query_devices()
     cable_in_idx: Optional[int] = None
@@ -81,7 +125,8 @@ def find_wasapi_dsp_devices(target_output_name: str = "") -> Tuple[Optional[int]
             cable_sr = int(round(d["default_samplerate"])) or 48000
             break
 
-    target_low = (target_output_name or "").strip().lower()
+    target_norm = normalize_device_name(target_output_name)
+    target_is_digital = is_digital_output_name(target_output_name)
     target_tag = _extract_hw_tag(target_output_name)
     candidates: List[Tuple[int, dict]] = []
     for i, d in enumerate(devices):
@@ -91,19 +136,33 @@ def find_wasapi_dsp_devices(target_output_name: str = "") -> Tuple[Optional[int]
             continue
         candidates.append((i, d))
 
-    if target_low:
+    # 1. Exact whitespace-normalized match (fixes '스피커(Realtek USB Audio)' vs '스피커 (Realtek USB Audio)')
+    if target_norm:
         for i, d in candidates:
-            d_low = d["name"].strip().lower()
-            if d_low == target_low or target_low in d_low or d_low in target_low:
+            if normalize_device_name(d["name"]) == target_norm:
                 out_idx, out_name, out_sr = i, d["name"], int(round(d["default_samplerate"]))
                 break
 
+    # 2. Substring normalized match (handles PortAudio name truncation) while respecting digital vs analog
+    if out_idx is None and target_norm:
+        for i, d in candidates:
+            if not target_is_digital and is_digital_output_name(d["name"]):
+                continue
+            d_norm = normalize_device_name(d["name"])
+            if target_norm in d_norm or d_norm in target_norm:
+                out_idx, out_name, out_sr = i, d["name"], int(round(d["default_samplerate"]))
+                break
+
+    # 3. Hardware tag fallback (e.g. '(realtekusbaudio)') - NEVER pick S/PDIF Digital Output for an analog target!
     if out_idx is None and target_tag:
         for i, d in candidates:
-            if target_tag in d["name"].lower():
+            if not target_is_digital and is_digital_output_name(d["name"]):
+                continue
+            if _extract_hw_tag(d["name"]) == target_tag or target_tag in normalize_device_name(d["name"]):
                 out_idx, out_name, out_sr = i, d["name"], int(round(d["default_samplerate"]))
                 break
 
+    # 4. PortAudio WASAPI default output device
     if out_idx is None:
         def_out = hostapis[wasapi_idx].get("default_output_device", -1)
         if def_out is not None and def_out >= 0:
@@ -112,14 +171,15 @@ def find_wasapi_dsp_devices(target_output_name: str = "") -> Tuple[Optional[int]
                     out_idx, out_name, out_sr = i, d["name"], int(round(d["default_samplerate"]))
                     break
 
+    # 5. Final fallback: prefer non-digital analog speakers/headsets before S/PDIF
     if out_idx is None and candidates:
-        out_idx, d = candidates[0]
-        out_name = d["name"]
-        out_sr = int(round(d["default_samplerate"]))
+        non_dig = [(i, d) for i, d in candidates if not is_digital_output_name(d["name"])]
+        pick_i, pick_d = non_dig[0] if non_dig else candidates[0]
+        out_idx, out_name, out_sr = pick_i, pick_d["name"], int(round(pick_d["default_samplerate"]))
 
-    # Prefer physical headset's native sample rate to avoid audiodg.exe software resampling on output!
+    # Prefer physical headset's native sample rate (44.1/48k) to avoid audiodg.exe resampling
     chosen_sr = out_sr if out_sr in (44100, 48000) else (cable_sr if cable_sr in (44100, 48000) else 48000)
-    return (cable_in_idx, out_idx, out_name, chosen_sr)
+    return (cable_in_idx, out_idx, out_name, chosen_sr, out_sr)
 
 
 class AudioRingBuffer:
@@ -829,6 +889,17 @@ class LimiterEngine:
             self._reopen_streams_event.set()
             self._wakeup_event.set()
 
+    def apply_output_device(self, output_device: str) -> None:
+        cleaned = str(output_device or "").strip()
+        with self._settings_lock:
+            self._settings.output_device = cleaned
+        self._retry_event.set()
+        self._wakeup_event.set()
+
+    def list_output_devices(self) -> List[str]:
+        names = list_non_vbcable_playback_names()
+        return names if names else list_wasapi_output_devices()
+
     def start_buffer_scan(self) -> None:
         """Start manual callback-jitter measurement (zero background work when not scanning)."""
         self._scan_in_last_t = 0.0
@@ -928,8 +999,12 @@ class LimiterEngine:
 
     def _open_dsp_streams(self) -> bool:
         self._close_dsp_streams()
-        target_name = self._real_ep.friendly_name if self._real_ep else ""
-        in_idx, out_idx, out_name, sr = find_wasapi_dsp_devices(target_name)
+        with self._settings_lock:
+            preferred_out = self._settings.output_device
+            buf_ms = int(self._settings.buffer_ms)
+
+        target_name = preferred_out or (self._real_ep.friendly_name if self._real_ep else "")
+        in_idx, out_idx, out_name, sr, out_native_sr = find_wasapi_dsp_devices(target_name)
         if in_idx is None:
             self._error_reason = "VB-CABLE 드라이버 설치가 필요합니다"
             self._dsp_ready = False
@@ -940,16 +1015,22 @@ class LimiterEngine:
             return False
 
         self._actual_out_name = out_name
-        wasapi_extra = sd.WasapiSettings(auto_convert=True)
+        wasapi_auto = sd.WasapiSettings(auto_convert=True)
         rates_to_try = [sr] + [r for r in (48000, 44100) if r != sr]
-        last_err: Optional[Exception] = None
+        if out_native_sr == 96000 and 96000 not in rates_to_try:
+            rates_to_try.append(96000)
 
-        with self._settings_lock:
-            buf_ms = int(self._settings.buffer_ms)
+        # Try auto_convert first (handles 96/192/384 kHz Realtek USB Audio cleanly), then plain WASAPI fallback
+        attempts: List[Tuple[int, Optional[sd.WasapiSettings]]] = [(r, wasapi_auto) for r in rates_to_try]
+        attempts.append((sr, None))
+        if out_native_sr in (44100, 48000, 96000) and out_native_sr != sr:
+            attempts.append((out_native_sr, None))
+
+        last_err: Optional[Exception] = None
         wasapi_lat = max(0.012, min(0.045, (buf_ms * 0.6) / 1000.0))
         ring_cap = max(220.0, float(buf_ms) * 4.5)
 
-        for rate in rates_to_try:
+        for rate, extra in attempts:
             in_stream = None
             out_stream = None
             try:
@@ -963,7 +1044,7 @@ class LimiterEngine:
                     channels=2,
                     dtype="float32",
                     latency=wasapi_lat,
-                    extra_settings=wasapi_extra,
+                    extra_settings=extra,
                     callback=self._input_callback,
                 )
                 out_stream = sd.OutputStream(
@@ -973,7 +1054,7 @@ class LimiterEngine:
                     channels=2,
                     dtype="float32",
                     latency=wasapi_lat,
-                    extra_settings=wasapi_extra,
+                    extra_settings=extra,
                     callback=self._output_callback,
                 )
                 in_stream.start()
@@ -1021,8 +1102,11 @@ class LimiterEngine:
             except Exception:
                 pass
 
+        with self._settings_lock:
+            preferred_out = self._settings.output_device
+
         self._vbc_ep = find_vbcable_input_endpoint()
-        self._real_ep = find_preferred_real_headset()
+        self._real_ep = find_preferred_real_headset(preferred_out)
 
         if self._vbc_ep is None:
             self._vbcable_missing = True
@@ -1034,7 +1118,11 @@ class LimiterEngine:
             self._error_reason = "출력 헤드셋/스피커를 찾을 수 없습니다"
             return
 
-        set_endpoint_volume_scalar(self._vbc_ep.endpoint_id, 1.0)
+        # Ensure BOTH VB-CABLE playback (CABLE Input) and capture (CABLE Output) are unmuted at 100%
+        set_endpoint_volume_scalar(self._vbc_ep.endpoint_id, 1.0, unmute=True)
+        vbc_cap = find_vbcable_capture_endpoint()
+        if vbc_cap is not None:
+            set_endpoint_volume_scalar(vbc_cap.endpoint_id, 1.0, unmute=True)
         self._vol_watcher.attach(self._real_ep.endpoint_id)
         self._headset_offset_db = self._vol_watcher.get_level_db(0.0)
 

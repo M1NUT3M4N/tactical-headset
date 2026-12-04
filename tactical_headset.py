@@ -1,4 +1,4 @@
-"""Entry point for Tactical Headset v0.14."""
+"""Entry point for Tactical Headset v0.15."""
 
 from __future__ import annotations
 
@@ -39,12 +39,12 @@ def _acquire_single_instance_mutex() -> int | None:
 
 def main() -> int:
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Utility.TacticalHeadset.014")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Utility.TacticalHeadset.015")
     except Exception:
         pass
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Tactical Headset v0.14")
+    app.setApplicationName("Tactical Headset v0.15")
     load_bundled_fonts()
     app.setFont(QFont("Pretendard", 9))
     app.setWindowIcon(load_headset_icon())
@@ -53,7 +53,7 @@ def main() -> int:
     if mutex == 0:
         QMessageBox.information(
             None,
-            "Tactical Headset v0.14",
+            "Tactical Headset v0.15",
             "이미 실행 중입니다.",
         )
         return 0

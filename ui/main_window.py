@@ -1,4 +1,4 @@
-"""Main PySide6 window for Tactical Headset v0.14."""
+"""Main PySide6 window for Tactical Headset v0.15."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ from pathlib import Path
 import sys
 import webbrowser
 
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QFontDatabase, QIcon, QPalette, QPixmap
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -137,10 +138,20 @@ class ElidedLabel(QLabel):
             self.setToolTip("")
 
 
+class OutputDeviceCombo(QComboBox):
+    """Flat header output selector that refreshes live active playback devices on click."""
+
+    popupOpening = Signal()
+
+    def showPopup(self) -> None:  # noqa: N802
+        self.popupOpening.emit()
+        super().showPopup()
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Tactical Headset v0.14")
+        self.setWindowTitle("Tactical Headset v0.15")
         self.setMinimumSize(620, 415)
         self.resize(780, 490)
 
@@ -155,6 +166,7 @@ class MainWindow(QMainWindow):
         self._tick_counter: int = 0
         self._applied_buffer_ms: int = int(self._settings.buffer_ms)
         self._scan_in_progress: bool = False
+        self._last_auto_device_name: str = ""
 
         self._col_status_idle = "color: #8f9a8c; font-weight: 500; background: transparent;"
         self._col_status_lim = "color: #e26d5a; font-weight: 600; background: transparent;"
@@ -237,7 +249,7 @@ class MainWindow(QMainWindow):
         title_top.setSpacing(7)
         lbl_title = QLabel("TACTICAL HEADSET")
         lbl_title.setObjectName("TitleLabel")
-        lbl_ver = QLabel("v0.14")
+        lbl_ver = QLabel("v0.15")
         lbl_ver.setObjectName("VersionLabel")
         title_top.addWidget(lbl_title)
         title_top.addWidget(lbl_ver, alignment=Qt.AlignBottom)
@@ -251,18 +263,26 @@ class MainWindow(QMainWindow):
 
         h_lay.addStretch(1)
 
-        # Flat SVG Headset + Device Name (zero pill border)
+        # Flat SVG Headset + Output Device Selector (Auto or direct physical output selection)
         dev_row = QHBoxLayout()
         dev_row.setSpacing(6)
         lbl_dev_ico = QLabel()
         lbl_dev_ico.setStyleSheet("background: transparent;")
         lbl_dev_ico.setPixmap(render_svg_pixmap("headset", "#9fa89c", 15))
         lbl_dev_ico.setFixedSize(16, 16)
-        self.lbl_device_badge = ElidedLabel("감지 중", shrinkable=True, min_width=64)
-        self.lbl_device_badge.setObjectName("DeviceText")
-        self.lbl_device_badge.setMaximumWidth(340)
+        self.combo_device = OutputDeviceCombo()
+        self.combo_device.setObjectName("DeviceCombo")
+        self.combo_device.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_device.setMinimumContentsLength(22)
+        self.combo_device.setMinimumWidth(180)
+        self.combo_device.setMaximumWidth(295)
+        self.combo_device.setFixedHeight(28)
+        self.combo_device.setCursor(Qt.PointingHandCursor)
+        self.combo_device.setToolTip("출력 장치 선택 (소리가 안 들리면 실제 헤드셋/스피커를 직접 선택하세요)")
+        self.combo_device.popupOpening.connect(self._refresh_output_device_list)
+        self.combo_device.currentIndexChanged.connect(self._on_output_device_selected)
         dev_row.addWidget(lbl_dev_ico)
-        dev_row.addWidget(self.lbl_device_badge)
+        dev_row.addWidget(self.combo_device)
         h_lay.addLayout(dev_row)
 
         h_lay.addSpacing(8)
@@ -369,13 +389,14 @@ class MainWindow(QMainWindow):
         guide_tooltip = (
             "<b>수동 연결 안내</b><br>"
             "1. 볼륨믹서 아이콘을 눌러 Windows 볼륨믹서를 여세요.<br>"
-            "2. 소리를 제한할 게임(앱)을 펼쳐 출력 장치를 "
+            "2. 소리를 제한할 앱을 펼쳐 출력 장치를 "
             "<b>CABLE Input(VB-Audio Virtual Cable)</b>으로 지정하세요.<br>"
             "3. 입력 장치(마이크)는 기본값을 유지하고, 이 앱을 종료할 때는 "
             "출력 장치를 <b>기본값</b>으로 되돌려주세요.<br><br>"
-            "<b>그래프 및 기본 보호</b><br>"
-            "노란 선(상한)으로 폭음을 차단하고, 하늘 선(증폭)을 끌어올려 발소리를 증폭합니다 (-60 dB는 증폭 OFF).<br>"
-            "수류탄/섬광탄의 고주파 이명(삐 소리)은 기본 내장 기능으로 자동 감지해 억제합니다."
+            "<b>소리가 안 들릴 때 확인</b><br>"
+            "우측 상단 헤드셋 목록에서 실제 스피커/헤드셋을 직접 선택해 보세요.<br>"
+            "그래프가 바닥(-60 dB)에서 안 움직이면 Windows 설정 &gt; 개인 정보 &gt; 마이크에서 "
+            "<b>데스크톱 앱의 마이크 액세스 허용</b>을 켜주세요."
         )
         self.btn_help = QPushButton("")
         self.btn_help.setObjectName("HelpBtn")
@@ -604,6 +625,7 @@ class MainWindow(QMainWindow):
         self.btn_pin.setIcon(self._ico_pin_on if s.always_on_top else self._ico_pin_off)
         self.btn_pin.setToolTip("항상 위 고정 중 (클릭하여 해제)" if s.always_on_top else "항상 위 고정")
         self._updating_ui = False
+        self._refresh_output_device_list()
 
     def _update_dyn_labels(self) -> None:
         s = self._settings
@@ -650,11 +672,65 @@ class MainWindow(QMainWindow):
             self._set_status_style(False, False)
             self._sync_static_status_once()
 
+    def _refresh_output_device_list(self) -> None:
+        prev_updating = self._updating_ui
+        self._updating_ui = True
+        try:
+            devices = self._engine.list_output_devices()
+            selected = self._settings.output_device
+            auto_label = (
+                f"자동 ({self._last_auto_device_name})"
+                if self._last_auto_device_name and self._last_auto_device_name != "감지 중"
+                else "자동 (기본 장치)"
+            )
+            self.combo_device.clear()
+            self.combo_device.addItem(auto_label, "")
+            sel_idx = 0
+            for idx, name in enumerate(devices, start=1):
+                self.combo_device.addItem(name, name)
+                if selected and name.strip().lower() == selected.strip().lower():
+                    sel_idx = idx
+            if selected and sel_idx == 0:
+                self.combo_device.addItem(selected, selected)
+                sel_idx = self.combo_device.count() - 1
+            self.combo_device.setCurrentIndex(sel_idx)
+            self._update_device_combo_tooltip()
+        finally:
+            self._updating_ui = prev_updating
+
+    def _update_device_display(self, active_name: str) -> None:
+        if not active_name or active_name == self._last_auto_device_name:
+            return
+        self._last_auto_device_name = active_name
+        if self.combo_device.count() > 0:
+            auto_label = f"자동 ({active_name})" if active_name != "감지 중" else "자동 (기본 장치)"
+            if self.combo_device.itemText(0) != auto_label:
+                self.combo_device.setItemText(0, auto_label)
+        self._update_device_combo_tooltip()
+
+    def _update_device_combo_tooltip(self) -> None:
+        cur = self.combo_device.currentText() or "감지 중"
+        self.combo_device.setToolTip(
+            f"현재 출력: {cur}\n소리가 안 들리면 목록에서 실제 헤드셋/스피커를 직접 선택하세요."
+        )
+
+    def _on_output_device_selected(self, index: int) -> None:
+        if self._updating_ui or index < 0:
+            return
+        chosen = str(self.combo_device.itemData(index) or "").strip()
+        if chosen == self._settings.output_device:
+            return
+        self._settings.output_device = chosen
+        self._update_device_combo_tooltip()
+        self._engine.apply_output_device(chosen)
+        self._save_timer.start()
+        QTimer.singleShot(550, self._sync_static_status_once)
+
     def _sync_static_status_once(self) -> None:
         t = self._engine.get_telemetry()
         if self.banner_vbcable.isVisible() != t.vbcable_missing:
             self.banner_vbcable.setVisible(t.vbcable_missing)
-        self.lbl_device_badge.setText(t.device_name)
+        self._update_device_display(t.device_name)
         self.graph_widget.set_limiter_active(t.limiter_active)
 
         if not self._settings.graph_enabled:
@@ -819,7 +895,7 @@ class MainWindow(QMainWindow):
             else:
                 self.lbl_status_hint.setText("보호 작동 중")
 
-            self.lbl_device_badge.setText(t.device_name)
+            self._update_device_display(t.device_name)
 
     # ------------------------------------------------------------------
     # Clean Shutdown

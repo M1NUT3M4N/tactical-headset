@@ -1,4 +1,4 @@
-"""Flat architectural pro-audio QSS theme for Tactical Headset v0.14.
+"""Flat architectural pro-audio QSS theme for Tactical Headset v0.15.
 
 Design rules:
 - Pretendard typography throughout
@@ -281,6 +281,37 @@ QComboBox::drop-down {
 }
 
 QComboBox::down-arrow {
+    image: url("__CHEVRON_DOWN_SVG__");
+    width: 10px;
+    height: 10px;
+}
+
+QComboBox#DeviceCombo {
+    background-color: #161b17;
+    border: 1px solid #2b342c;
+    border-radius: 2px;
+    padding: 2px 24px 2px 8px;
+    color: #cfd5cb;
+    font-family: "Pretendard", sans-serif;
+    font-size: 12px;
+    font-weight: 500;
+    min-height: 22px;
+}
+
+QComboBox#DeviceCombo:hover {
+    background-color: #1c221d;
+    border-color: #4c5a4d;
+    color: #e6eae2;
+}
+
+QComboBox#DeviceCombo::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    border: none;
+    width: 22px;
+}
+
+QComboBox#DeviceCombo::down-arrow {
     image: url("__CHEVRON_DOWN_SVG__");
     width: 10px;
     height: 10px;
