@@ -1,4 +1,4 @@
-"""Low-CPU 20 FPS architectural decibel oscilloscope with cached grid and draggable Ceiling & Boost lines."""
+"""Low-CPU 15 FPS architectural decibel oscilloscope with cached grid and draggable Ceiling & Boost lines."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ MAX_DISPLAY_DB = 0.0
 BOOST_OFF_DB = -60.0
 NOISE_GATE_LOW_DB = -62.0
 MIN_GAP_DB = 2.0
-HISTORY_LEN = 100  # 5.0 seconds at 20 FPS (ultra-low Main Thread / GIL load)
+HISTORY_LEN = 75  # 5.0 seconds at 15 FPS (ultra-low Main Thread / GIL load for low-spec PCs)
 
 
 class DecibelGraphWidget(QWidget):

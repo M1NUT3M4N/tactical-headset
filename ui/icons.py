@@ -78,21 +78,6 @@ _SVGS = {
           <path d="M3 3l18 18"/>
         </svg>
     """,
-    "notch": """
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
-             stroke="{color}" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter">
-          <path d="M2 7h6l4 11 4-11h6"/>
-          <path d="M12 3v3"/>
-        </svg>
-    """,
-    "notch_off": """
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
-             stroke="{color}" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter">
-          <path d="M2 7h5"/>
-          <path d="M16 7h6"/>
-          <path d="M3 3l18 18"/>
-        </svg>
-    """,
 }
 
 

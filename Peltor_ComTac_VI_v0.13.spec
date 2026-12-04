@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Lean PyInstaller onefile spec for Peltor ComTac VI v0.7 (Brickwall + Boost + Tinnitus Guard)."""
+"""Lean PyInstaller onefile spec for Peltor ComTac VI v0.13 (Low-Spec Optimized + Built-in Tinnitus Guard)."""
 
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
@@ -136,7 +136,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='Peltor_ComTac_VI_v0.7',
+    name='Peltor_ComTac_VI_v0.13',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
