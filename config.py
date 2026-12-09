@@ -25,7 +25,7 @@ class LimiterSettings:
     floor_db: float = -60.0  # -60.0 (OFF) .. ceiling_db - 2.0 dBFS (quiet-sound upward boost target)
     recovery_ms: float = 300.0  # 50.0 .. 1000.0 ms (unified Hold + Release)
     ratio: float = 100.0  # >= 50.0 treated as infinity (brickwall)
-    buffer_ms: int = 40  # 20 .. 100 ms (5 ms step; ring cushion + proportional WASAPI headroom)
+    buffer_ms: int = 15  # 15 .. 100 ms (5 ms step; ring cushion + proportional WASAPI headroom)
     output_device: str = ""  # "" = Auto (Windows default non-VB-CABLE output)
     always_on_top: bool = False
     graph_enabled: bool = True
@@ -36,7 +36,7 @@ class LimiterSettings:
         self.recovery_ms = max(50.0, min(1000.0, float(self.recovery_ms)))
         self.ratio = max(2.0, min(100.0, float(self.ratio)))
         snapped_buf = int(round(float(self.buffer_ms) / 5.0) * 5)
-        self.buffer_ms = max(20, min(100, snapped_buf))
+        self.buffer_ms = max(15, min(100, snapped_buf))
         self.output_device = str(self.output_device or "").strip()
         self.graph_enabled = bool(self.graph_enabled)
         return self

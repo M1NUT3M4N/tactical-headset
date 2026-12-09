@@ -190,14 +190,15 @@ class AudioRingBuffer:
     on all PCs regardless of clock direction.
     """
 
-    def __init__(self, sample_rate: int = 48000, capacity_ms: float = 220.0, target_cushion_ms: float = 40.0) -> None:
+    def __init__(self, sample_rate: int = 48000, capacity_ms: float = 220.0, target_cushion_ms: float = 15.0) -> None:
         self._sr = max(8000, int(sample_rate))
         self._cap = max(8192, int(round(self._sr * capacity_ms / 1000.0)))
-        self._target = max(1440, int(round(self._sr * target_cushion_ms / 1000.0)))
+        self._target = max(720, int(round(self._sr * target_cushion_ms / 1000.0)))
         self._buf = np.zeros((self._cap, 2), dtype=np.float32)
         self._rpos: float = 0.0
         self._wpos: int = 0
         self._count: float = 0.0
+        self._err_int: float = 0.0
         self._primed: bool = False
         self._need_fade_in: bool = False
         self._fade_in_96 = np.linspace(0.0, 1.0, 96, dtype=np.float32)[:, None]
@@ -212,6 +213,7 @@ class AudioRingBuffer:
             self._rpos = 0.0
             self._wpos = 0
             self._count = 0.0
+            self._err_int = 0.0
             self._primed = False
             self._need_fade_in = False
 
@@ -240,7 +242,7 @@ class AudioRingBuffer:
                 self._buf[0:rem] = frames[first:]
             self._wpos = (self._wpos + n) % self._cap
             self._count += n
-            if not self._primed and self._count >= self._target:
+            if not self._primed and self._count >= self._target + (n // 2):
                 self._primed = True
                 self._need_fade_in = True
 
@@ -251,13 +253,17 @@ class AudioRingBuffer:
                 out.fill(0.0)
                 return
 
-            # Bi-directional deadband proportional rate controller (+-0.40% max = inaudible sync)
-            err = (self._count - self._target) / float(self._target)
-            if abs(err) < 0.08:
-                step = 1.0
+            # Control sawtooth midpoint with critically-damped PI (zero overshoot, zero steady-state droop)
+            eff_target = max(float(self._target), n * 1.5 + 64.0)
+            mid_count = self._count - 0.5 * n
+            err = (mid_count - eff_target) / eff_target
+            if abs(err) < 0.25:
+                self._err_int = max(-0.0038, min(0.0038, self._err_int + err * 0.000020))
+            if abs(err) < 0.02:
+                p_term = 0.0
             else:
-                adj = (err - math.copysign(0.08, err)) * 0.012
-                step = 1.0 + max(-0.0040, min(0.0040, adj))
+                p_term = (err - math.copysign(0.02, err)) * 0.030
+            step = 1.0 + max(-0.0040, min(0.0040, p_term + self._err_int))
 
             need = n * step + 2.0
             if self._count < need:
@@ -882,7 +888,7 @@ class LimiterEngine:
         self._wakeup_event.set()
 
     def apply_buffer_ms(self, buffer_ms: int) -> None:
-        snapped = max(20, min(100, int(round(float(buffer_ms) / 5.0) * 5)))
+        snapped = max(15, min(100, int(round(float(buffer_ms) / 5.0) * 5)))
         with self._settings_lock:
             self._settings.buffer_ms = snapped
         if snapped != self._active_buffer_ms or not self._dsp_ready:
@@ -916,13 +922,13 @@ class LimiterEngine:
         uf_delta = (self._ring.underflows - self._scan_start_underflows) if self._ring is not None else 0
         of_delta = (self._ring.overflows - self._scan_start_overflows) if self._ring is not None else 0
 
-        raw_rec = 20.0 + jitter * 1.8
+        raw_rec = 15.0 + jitter * 1.8
         if uf_delta > 0:
-            raw_rec = max(raw_rec + uf_delta * 12.0, 55.0)
+            raw_rec = max(raw_rec + uf_delta * 12.0, 50.0)
         if of_delta > 0:
             raw_rec += 10.0
 
-        rec_ms = max(20, min(100, int(round(raw_rec / 5.0) * 5)))
+        rec_ms = max(15, min(100, int(round(raw_rec / 5.0) * 5)))
         return (rec_ms, jitter)
 
     def set_graph_active(self, active: bool) -> None:
@@ -1027,7 +1033,7 @@ class LimiterEngine:
             attempts.append((out_native_sr, None))
 
         last_err: Optional[Exception] = None
-        wasapi_lat = max(0.012, min(0.045, (buf_ms * 0.6) / 1000.0))
+        wasapi_lat = max(0.010, min(0.045, (buf_ms * 0.6) / 1000.0))
         ring_cap = max(220.0, float(buf_ms) * 4.5)
 
         for rate, extra in attempts:

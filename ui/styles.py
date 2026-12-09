@@ -1,4 +1,4 @@
-"""Flat architectural pro-audio QSS theme for Tactical Headset v0.15.
+"""Flat architectural pro-audio QSS theme for Tactical Headset v0.16.
 
 Design rules:
 - Pretendard typography throughout

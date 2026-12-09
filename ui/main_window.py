@@ -1,4 +1,4 @@
-"""Main PySide6 window for Tactical Headset v0.15."""
+"""Main PySide6 window for Tactical Headset v0.16."""
 
 from __future__ import annotations
 
@@ -151,7 +151,7 @@ class OutputDeviceCombo(QComboBox):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Tactical Headset v0.15")
+        self.setWindowTitle("Tactical Headset v0.16")
         self.setMinimumSize(620, 415)
         self.resize(780, 490)
 
@@ -249,7 +249,7 @@ class MainWindow(QMainWindow):
         title_top.setSpacing(7)
         lbl_title = QLabel("TACTICAL HEADSET")
         lbl_title.setObjectName("TitleLabel")
-        lbl_ver = QLabel("v0.15")
+        lbl_ver = QLabel("v0.16")
         lbl_ver.setObjectName("VersionLabel")
         title_top.addWidget(lbl_title)
         title_top.addWidget(lbl_ver, alignment=Qt.AlignBottom)
@@ -555,7 +555,7 @@ class MainWindow(QMainWindow):
 
         self.slider_buffer = QSlider(Qt.Horizontal)
         self.slider_buffer.setObjectName("FineSlider")
-        self.slider_buffer.setRange(4, 20)  # 20 .. 100 ms in 5 ms steps
+        self.slider_buffer.setRange(3, 20)  # 15 .. 100 ms in 5 ms steps
         self.slider_buffer.setMinimumHeight(20)
         self.slider_buffer.setToolTip(meaning_tooltip)
         self.slider_buffer.valueChanged.connect(self._on_buffer_slider_changed)
@@ -610,7 +610,7 @@ class MainWindow(QMainWindow):
         self.graph_widget.set_limiter_active(s.enabled)
         self.slider_recovery.setValue(int(round(s.recovery_ms)))
         self.slider_ratio.setValue(50 if s.ratio >= 50 else int(round(s.ratio)))
-        self.slider_buffer.setValue(max(4, min(20, int(round(s.buffer_ms / 5.0)))))
+        self.slider_buffer.setValue(max(3, min(20, int(round(s.buffer_ms / 5.0)))))
         self._applied_buffer_ms = int(s.buffer_ms)
         self.btn_buf_apply.setEnabled(False)
         self._update_dyn_labels()
@@ -831,7 +831,7 @@ class MainWindow(QMainWindow):
         self.lbl_buf_rec.setStyleSheet(
             'color: #5ab8c9; font-family: Consolas, "Pretendard", monospace; font-size: 11px; font-weight: 600; background: transparent;'
         )
-        self.slider_buffer.setValue(max(4, min(20, int(round(rec_ms / 5.0)))))
+        self.slider_buffer.setValue(max(3, min(20, int(round(rec_ms / 5.0)))))
         self.lbl_buffer.setText(f"{rec_ms} ms")
         self.btn_buf_apply.setEnabled(rec_ms != self._applied_buffer_ms)
 
