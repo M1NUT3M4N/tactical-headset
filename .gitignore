@@ -1,4 +1,7 @@
-# Virtual environments & Python caches
+# Rust build outputs
+target/
+
+# Legacy Python caches & virtual environments
 .venv/
 __pycache__/
 *.py[cod]
@@ -10,11 +13,8 @@ dist/
 dist_release/
 *.exe
 *.lnk
+*.spec
 
 # Local runtime settings
 *_settings.json
 settings.json
-
-# Keep only the active build spec
-*.spec
-!Tactical_Headset_v0.16.spec
