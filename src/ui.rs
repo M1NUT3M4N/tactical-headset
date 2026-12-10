@@ -1,10 +1,11 @@
-//! Flat architectural dark UI for Tactical Headset v0.17 (egui / eframe).
+//! Flat architectural dark UI for Tactical Headset v0.18 (Zero-GPU pure CPU egui).
 //!
 //! Design rules preserved 100%:
 //! - Embedded Pretendard typography (zero external font files)
 //! - Unified 2px corner radius across every control, graph frame, and dB tag
 //! - Crisp procedural vector icons (zero emojis, zero status dots, zero middle dots, zero em-dashes)
 //! - Zero nested card boxes, zero pills, hairline dividers only
+//! - Zero OpenGL / Direct3D / Vulkan context (zero AMD/NVIDIA 3D hook interference with games)
 
 use crate::config::{config_path, load_settings, save_settings, LimiterSettings, APP_VERSION};
 use crate::dsp::{BOOST_OFF_DB, NOISE_GATE_LOW_DB};
@@ -12,18 +13,19 @@ use crate::engine::{LimiterEngine, TelemetrySnapshot};
 use egui::{
     Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Id,
     Layout, Pos2, Rect, Response, RichText, Rounding, Sense, Shape, Stroke, TextureHandle,
-    TextureOptions, Ui, Vec2, ViewportCommand,
+    TextureOptions, Ui, Vec2,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+pub const BG_MAIN: Color32 = Color32::from_rgb(0x11, 0x14, 0x12);
 
 const FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/Pretendard-Regular.ttf");
 const FONT_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Pretendard-SemiBold.ttf");
 const FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/Pretendard-Bold.ttf");
 const ICON_PNG: &[u8] = include_bytes!("../assets/tactical_headset.png");
 
-const BG_MAIN: Color32 = Color32::from_rgb(0x11, 0x14, 0x12);
 const BG_PANEL: Color32 = Color32::from_rgb(0x0d, 0x10, 0x0e);
 const BG_BTN: Color32 = Color32::from_rgb(0x1a, 0x20, 0x1b);
 const BG_BTN_HOVER: Color32 = Color32::from_rgb(0x23, 0x2b, 0x24);
@@ -165,24 +167,22 @@ pub struct TacticalHeadsetApp {
 
     // Preview / screenshot verification mode (used only when --capture-preview is passed)
     preview_mode: bool,
-    preview_out: Option<PathBuf>,
-    preview_frames: u32,
+    pub always_on_top_changed: Option<bool>,
 }
 
 impl TacticalHeadsetApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, preview_out: Option<PathBuf>) -> Self {
-        configure_fonts_and_style(&cc.egui_ctx);
+    pub fn new(ctx: &egui::Context, preview_mode: bool) -> Self {
+        configure_fonts_and_style(ctx);
 
         let (rgba, w, h) = decode_embedded_icon_rgba();
         let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-        let icon_tex = Some(cc.egui_ctx.load_texture(
+        let icon_tex = Some(ctx.load_texture(
             "headset_icon",
             color_img,
             TextureOptions::LINEAR,
         ));
 
         let cfg_path = config_path();
-        let preview_mode = preview_out.is_some();
         let mut settings = if preview_mode {
             LimiterSettings {
                 enabled: true,
@@ -248,10 +248,6 @@ impl TacticalHeadsetApp {
 
         let applied_buffer_ms = settings.buffer_ms;
         let always_on_top = settings.always_on_top;
-        if always_on_top && !preview_mode {
-            cc.egui_ctx
-                .send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-        }
 
         Self {
             cfg_path,
@@ -278,9 +274,78 @@ impl TacticalHeadsetApp {
             show_help_popup: false,
             applied_always_on_top: always_on_top,
             preview_mode,
-            preview_out,
-            preview_frames: 0,
+            always_on_top_changed: if always_on_top && !preview_mode { Some(true) } else { None },
         }
+    }
+
+    pub fn next_repaint_delay(&self, minimized: bool) -> Option<Duration> {
+        if self.preview_mode {
+            return None;
+        }
+        if self.dirty_since.is_some() {
+            return Some(Duration::from_millis(200));
+        }
+        if self.scan_in_progress {
+            return Some(Duration::from_millis(120));
+        }
+        if minimized {
+            // TRUE ZERO GPU / ZERO CPU / ZERO DWM WAKEUP while minimized!
+            return None;
+        }
+        if self.settings.graph_enabled {
+            Some(Duration::from_millis(66))
+        } else if !self.telemetry.dsp_ready {
+            // Poll once/sec only until initial DSP device name resolves, then sleep completely!
+            Some(Duration::from_millis(600))
+        } else {
+            // TRUE ZERO REPAINT when graph is OFF and DSP is healthy!
+            None
+        }
+    }
+
+    pub fn tick_background(&mut self) {
+        self.flush_save_if_due(false);
+        if self.scan_in_progress {
+            self.poll_engine();
+        }
+    }
+
+    pub fn render(&mut self, ctx: &egui::Context) {
+        self.poll_engine();
+        self.flush_save_if_due(false);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG_MAIN).inner_margin(egui::Margin::symmetric(18.0, 14.0)))
+            .show(ctx, |ui| {
+                self.draw_header(ui, ctx);
+                ui.add_space(8.0);
+                draw_divider(ui);
+                ui.add_space(10.0);
+
+                if self.telemetry.vbcable_missing {
+                    self.draw_vbcable_banner(ui);
+                    ui.add_space(10.0);
+                }
+
+                self.draw_oscilloscope(ui);
+
+                ui.add_space(10.0);
+                draw_divider(ui);
+                ui.add_space(8.0);
+
+                self.draw_output_row(ui);
+
+                ui.add_space(8.0);
+                draw_divider(ui);
+                ui.add_space(8.0);
+
+                self.draw_tuning_section(ui);
+            });
+    }
+
+    pub fn shutdown(&mut self) {
+        self.flush_save_if_due(true);
+        self.engine.stop();
     }
 
     fn mark_dirty(&mut self) {
@@ -421,11 +486,7 @@ impl TacticalHeadsetApp {
                     self.settings.always_on_top = !self.settings.always_on_top;
                     if self.settings.always_on_top != self.applied_always_on_top {
                         self.applied_always_on_top = self.settings.always_on_top;
-                        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.applied_always_on_top {
-                            egui::WindowLevel::AlwaysOnTop
-                        } else {
-                            egui::WindowLevel::Normal
-                        }));
+                        self.always_on_top_changed = Some(self.applied_always_on_top);
                     }
                     self.mark_dirty();
                 }
@@ -1172,75 +1233,6 @@ impl TacticalHeadsetApp {
     }
 }
 
-impl eframe::App for TacticalHeadsetApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_engine();
-        self.flush_save_if_due(false);
-
-        // Check screenshot event in preview capture mode
-        if self.preview_mode {
-            let mut saved_path: Option<PathBuf> = None;
-            ctx.input(|i| {
-                for ev in &i.events {
-                    if let egui::Event::Screenshot { image, .. } = ev {
-                        if let Some(ref out_p) = self.preview_out {
-                            if save_rgba_png(out_p, image.size[0] as u32, image.size[1] as u32, image.as_raw()).is_ok() {
-                                saved_path = Some(out_p.clone());
-                            }
-                        }
-                    }
-                }
-            });
-            if saved_path.is_some() {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-                return;
-            }
-            self.preview_frames += 1;
-            if self.preview_frames == 4 {
-                ctx.send_viewport_cmd(ViewportCommand::Screenshot);
-            }
-            ctx.request_repaint();
-        } else if self.settings.graph_enabled || self.scan_in_progress {
-            ctx.request_repaint_after(Duration::from_millis(66));
-        } else {
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_MAIN).inner_margin(egui::Margin::symmetric(18.0, 14.0)))
-            .show(ctx, |ui| {
-                self.draw_header(ui, ctx);
-                ui.add_space(8.0);
-                draw_divider(ui);
-                ui.add_space(10.0);
-
-                if self.telemetry.vbcable_missing {
-                    self.draw_vbcable_banner(ui);
-                    ui.add_space(10.0);
-                }
-
-                self.draw_oscilloscope(ui);
-
-                ui.add_space(10.0);
-                draw_divider(ui);
-                ui.add_space(8.0);
-
-                self.draw_output_row(ui);
-
-                ui.add_space(8.0);
-                draw_divider(ui);
-                ui.add_space(8.0);
-
-                self.draw_tuning_section(ui);
-            });
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.flush_save_if_due(true);
-        self.engine.stop();
-    }
-}
-
 fn draw_divider(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, BORDER_SUBTLE);
@@ -1489,13 +1481,20 @@ fn open_shell_target(target: &str) {
     }
 }
 
-fn save_rgba_png(path: &PathBuf, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
+pub fn save_xrgb_png(path: &PathBuf, w: u32, h: u32, xrgb: &[u32]) -> std::io::Result<()> {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for &px in xrgb {
+        rgba.push(((px >> 16) & 0xFF) as u8);
+        rgba.push(((px >> 8) & 0xFF) as u8);
+        rgba.push((px & 0xFF) as u8);
+        rgba.push(255);
+    }
     let file = std::fs::File::create(path)?;
     let w_buf = std::io::BufWriter::new(file);
     let mut enc = png::Encoder::new(w_buf, w, h);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     let mut writer = enc.write_header().map_err(std::io::Error::other)?;
-    writer.write_image_data(rgba).map_err(std::io::Error::other)?;
+    writer.write_image_data(&rgba).map_err(std::io::Error::other)?;
     Ok(())
 }

@@ -4,16 +4,26 @@ mod audio_device;
 mod config;
 mod dsp;
 mod engine;
+mod sw_render;
 mod ui;
 
 use crate::config::APP_TITLE;
-use crate::ui::{decode_embedded_icon_rgba, TacticalHeadsetApp};
+use crate::sw_render::CpuEguiRenderer;
+use crate::ui::{decode_embedded_icon_rgba, save_xrgb_png, TacticalHeadsetApp, BG_MAIN};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Instant;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Icon, Window, WindowId, WindowLevel};
 
 struct InstanceGuard(HANDLE);
 
@@ -41,7 +51,234 @@ fn acquire_single_instance_mutex() -> Result<Option<InstanceGuard>, ()> {
     }
 }
 
-fn main() -> eframe::Result<()> {
+struct WindowHost {
+    preview_out: Option<PathBuf>,
+    window: Option<Rc<Window>>,
+    _sb_ctx: Option<softbuffer::Context<Rc<Window>>>,
+    surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    egui_ctx: egui::Context,
+    egui_winit: Option<egui_winit::State>,
+    renderer: CpuEguiRenderer,
+    app: Option<TacticalHeadsetApp>,
+    needs_redraw: bool,
+    next_frame_at: Instant,
+    preview_frames: u32,
+}
+
+impl WindowHost {
+    fn new(preview_out: Option<PathBuf>) -> Self {
+        Self {
+            preview_out,
+            window: None,
+            _sb_ctx: None,
+            surface: None,
+            egui_ctx: egui::Context::default(),
+            egui_winit: None,
+            renderer: CpuEguiRenderer::new(),
+            app: None,
+            needs_redraw: true,
+            next_frame_at: Instant::now(),
+            preview_frames: 0,
+        }
+    }
+
+    fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let (Some(window), Some(surface), Some(ew), Some(app)) = (
+            self.window.as_ref(),
+            self.surface.as_mut(),
+            self.egui_winit.as_mut(),
+            self.app.as_mut(),
+        ) else {
+            return;
+        };
+
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+
+        let ppp = window.scale_factor() as f32;
+        self.egui_ctx.set_pixels_per_point(ppp);
+
+        let raw_input = ew.take_egui_input(window);
+        let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            app.render(ctx);
+        });
+
+        if let Some(on_top) = app.always_on_top_changed.take() {
+            window.set_window_level(if on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+        }
+
+        ew.handle_platform_output(window, full_output.platform_output);
+        self.renderer.update_textures(&full_output.textures_delta);
+        let primitives = self
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+
+        let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+            return;
+        };
+        if surface.resize(nw, nh).is_ok() {
+            if let Ok(mut buffer) = surface.buffer_mut() {
+                self.renderer.paint(
+                    &mut buffer,
+                    size.width as usize,
+                    size.height as usize,
+                    full_output.pixels_per_point,
+                    BG_MAIN,
+                    &primitives,
+                );
+
+                if let Some(ref out_p) = self.preview_out {
+                    self.preview_frames += 1;
+                    if self.preview_frames >= 3 {
+                        let _ = save_xrgb_png(out_p, size.width, size.height, &buffer);
+                        let _ = buffer.present();
+                        event_loop.exit();
+                        return;
+                    }
+                }
+                let _ = buffer.present();
+            }
+        }
+    }
+}
+
+impl ApplicationHandler for WindowHost {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+
+        let (rgba, w, h) = decode_embedded_icon_rgba();
+        let icon = Icon::from_rgba(rgba, w, h).ok();
+
+        let attrs = Window::default_attributes()
+            .with_title(APP_TITLE)
+            .with_inner_size(LogicalSize::new(780.0, 490.0))
+            .with_min_inner_size(LogicalSize::new(620.0, 415.0))
+            .with_window_icon(icon);
+
+        let window = Rc::new(event_loop.create_window(attrs).expect("create window"));
+        let sb_ctx = softbuffer::Context::new(Rc::clone(&window)).expect("softbuffer context");
+        let surface = softbuffer::Surface::new(&sb_ctx, Rc::clone(&window)).expect("softbuffer surface");
+
+        let ew = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            window.as_ref(),
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+
+        let mut app = TacticalHeadsetApp::new(&self.egui_ctx, self.preview_out.is_some());
+        if let Some(on_top) = app.always_on_top_changed.take() {
+            window.set_window_level(if on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+        }
+
+        window.request_redraw();
+        self.window = Some(window);
+        self._sb_ctx = Some(sb_ctx);
+        self.surface = Some(surface);
+        self.egui_winit = Some(ew);
+        self.app = Some(app);
+        self.needs_redraw = true;
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let (Some(window), Some(ew)) = (self.window.as_ref(), self.egui_winit.as_mut()) {
+            let resp = ew.on_window_event(window, &event);
+            if resp.repaint {
+                self.needs_redraw = true;
+            }
+        }
+
+        match event {
+            WindowEvent::CloseRequested => {
+                if let Some(ref mut app) = self.app {
+                    app.shutdown();
+                }
+                event_loop.exit();
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(_) => {
+                self.needs_redraw = true;
+            }
+            WindowEvent::RedrawRequested => {
+                self.needs_redraw = false;
+                self.render_frame(event_loop);
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let minimized = self
+            .window
+            .as_ref()
+            .and_then(|w| w.is_minimized())
+            .unwrap_or(false);
+
+        if let Some(ref mut app) = self.app {
+            app.tick_background();
+        }
+
+        if self.preview_out.is_some() {
+            if let Some(ref w) = self.window {
+                w.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::Poll);
+            return;
+        }
+
+        let delay = self
+            .app
+            .as_ref()
+            .and_then(|a| a.next_repaint_delay(minimized));
+
+        if self.needs_redraw && !minimized {
+            if let Some(ref w) = self.window {
+                w.request_redraw();
+            }
+            if let Some(d) = delay {
+                self.next_frame_at = Instant::now() + d;
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            return;
+        }
+
+        match delay {
+            Some(d) => {
+                let now = Instant::now();
+                if now >= self.next_frame_at {
+                    self.next_frame_at = now + d;
+                    if let Some(ref w) = self.window {
+                        if !minimized {
+                            w.request_redraw();
+                        }
+                    }
+                }
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
+            }
+            None => {
+                // TRUE ZERO REPAINT: thread sleeps in OS WaitMessage until user interacts!
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+        }
+    }
+}
+
+fn main() {
     let args: Vec<String> = std::env::args().collect();
     let preview_out = args
         .windows(2)
@@ -49,7 +286,9 @@ fn main() -> eframe::Result<()> {
         .map(|w| PathBuf::from(&w[1]));
 
     unsafe {
-        let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(w!("Utility.TacticalHeadset.017").as_ptr()));
+        let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(
+            w!("Utility.TacticalHeadset.018").as_ptr(),
+        ));
     }
 
     let _guard = if preview_out.is_none() {
@@ -66,32 +305,14 @@ fn main() -> eframe::Result<()> {
                         MB_OK | MB_ICONINFORMATION,
                     );
                 }
-                return Ok(());
+                return;
             }
         }
     } else {
         None
     };
 
-    let (rgba, w, h) = decode_embedded_icon_rgba();
-    let icon = egui::IconData {
-        rgba,
-        width: w,
-        height: h,
-    };
-
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_TITLE)
-            .with_inner_size([780.0, 490.0])
-            .with_min_inner_size([620.0, 415.0])
-            .with_icon(icon),
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        APP_TITLE,
-        options,
-        Box::new(move |cc| Ok(Box::new(TacticalHeadsetApp::new(cc, preview_out)))),
-    )
+    let event_loop = EventLoop::new().expect("create event loop");
+    let mut host = WindowHost::new(preview_out);
+    let _ = event_loop.run_app(&mut host);
 }

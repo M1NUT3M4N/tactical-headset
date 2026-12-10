@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "v0.17";
-pub const APP_TITLE: &str = "Tactical Headset v0.17";
+pub const APP_VERSION: &str = "v0.18";
+pub const APP_TITLE: &str = "Tactical Headset v0.18";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]

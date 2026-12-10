@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::core::{GUID, PCWSTR, w};
+use windows::core::GUID;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
     IAudioCaptureClient, IAudioClient, IAudioRenderClient, AUDCLNT_BUFFERFLAGS_SILENT,
@@ -30,8 +30,8 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
-    WaitForSingleObject,
+    CreateEventW, GetCurrentThread, SetThreadPriority, WaitForSingleObject,
+    THREAD_PRIORITY_ABOVE_NORMAL,
 };
 
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
@@ -490,8 +490,7 @@ fn open_wasapi_pair(
 fn run_capture_loop(shared: Arc<SharedState>, cap_id: String, sr: u32, hns_duration: i64) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let mut task_idx = 0u32;
-        let mmcss = AvSetMmThreadCharacteristicsW(PCWSTR(w!("Pro Audio").as_ptr()), &mut task_idx).ok();
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
         let _ = (|| -> windows::core::Result<()> {
             let dev = get_device_by_id(&cap_id)?;
@@ -618,9 +617,6 @@ fn run_capture_loop(shared: Arc<SharedState>, cap_id: String, sr: u32, hns_durat
             Ok(())
         })();
 
-        if let Some(h) = mmcss {
-            let _ = AvRevertMmThreadCharacteristics(h);
-        }
         CoUninitialize();
     }
 }
@@ -628,8 +624,7 @@ fn run_capture_loop(shared: Arc<SharedState>, cap_id: String, sr: u32, hns_durat
 fn run_render_loop(shared: Arc<SharedState>, ren_id: String, sr: u32, hns_duration: i64) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let mut task_idx = 0u32;
-        let mmcss = AvSetMmThreadCharacteristicsW(PCWSTR(w!("Pro Audio").as_ptr()), &mut task_idx).ok();
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
         let _ = (|| -> windows::core::Result<()> {
             let dev = get_device_by_id(&ren_id)?;
@@ -715,9 +710,6 @@ fn run_render_loop(shared: Arc<SharedState>, ren_id: String, sr: u32, hns_durati
             Ok(())
         })();
 
-        if let Some(h) = mmcss {
-            let _ = AvRevertMmThreadCharacteristics(h);
-        }
         CoUninitialize();
     }
 }
