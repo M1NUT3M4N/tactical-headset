@@ -1,17 +1,18 @@
-# Tactical Headset (v0.18)
+# Tactical Headset (v0.19)
 
 **Active Hearing Defender for Windows (Zero-GPU Pure Rust Native)**
 
 실시간 **5ms 선행예측(Lookahead) 마스터링 브릭월 리미터**, **피크 엔벨로프 작은 소리 증폭(Upward Compression)**, **내장형 고주파 이명(삐 소리) 자동 노치 억제**, **수동 오디오 버퍼 스캔 및 출력 장치 직접 선택**을 **GPU 3D 컨텍스트 없는 순수 Rust 네이티브(Direct WASAPI + 순수 CPU 2D Win32 GDI)**로 구현한 Windows용 초저부하 데시벨 보호 유틸리티입니다.
 
-![Tactical Headset v0.18 Preview](docs/preview.png)
+![Tactical Headset v0.19 Preview](docs/preview.png)
 
 ## 주요 기능
 
 - **Zero-GPU 100% 순수 Rust 네이티브 (배그·게임 렉 및 DWM/드라이버 간섭 제로)**
   - OpenGL·Direct3D·Vulkan 등 **GPU 3D 드라이버를 전혀 로드하지 않는** 순수 CPU 2D 소프트웨어 렌더러(Win32 GDI)를 사용해 AMD Adrenalin(`amdihk64.dll`/`atio6axx.dll`) 및 NVIDIA OpenGL 3D 게임 후킹·WDDM 컨텍스트 전환·DWM DirectFlip 해제를 원천 차단했습니다.
   - 그래프 OFF 또는 창 최소화 시 UI 스레드가 OS 대기(`0 FPS`)로 완전 잠들어 GPU/DWM 부하 `0%`를 유지합니다.
-  - Windows **Direct WASAPI 이벤트 구동(Shared Mode)** + 오디오 콜백 내 힙 할당 `0회`, MMCSS 스로틀링 없는 일반 `ABOVE_NORMAL` 우선순위로 동작합니다.
+  - Windows **Direct WASAPI 이벤트 구동(Shared Mode)** + **완전 Lock-Free SPSC 오디오 파이프(`ringbuf`)** + **무할당 원자적 DSP 파라미터**로 오디오 콜백 내 뮤텍스 대기 및 힙 할당 `0회`를 달성했습니다.
+  - 마지막으로 조절한 창 크기를 `tactical_headset_settings.json`에 자동 저장해 재실행 시 그대로 복원합니다.
   - 실행 시 임시 압축 해제 없이 즉시 기동되는 단일 포터블 `.exe` (`Pretendard` 한글 폰트 내장).
 - **5ms Lookahead + 2.5ms FIR 브릭월 리미터**
   - 큰 소리가 출력에 도달하기 5ms 전에 먼저 감지해 2.5ms 선형 램프로 부드럽게 감쇠합니다 (`0.000 dB` 오버슈트 보장).
@@ -30,7 +31,7 @@
 ## 사용 방법
 
 1. 공식 디지털 서명 무료 가상 오디오 드라이버 **[VB-CABLE](https://vb-audio.com/Cable/)** 을 1회 설치합니다 (64비트 Windows는 `VBCABLE_Setup_x64.exe`를 관리자 권한으로 실행 후 재부팅).
-2. [Releases](https://github.com/M1NUT3M4N/tactical-headset/releases)에서 `Tactical_Headset_v0.18.exe`를 다운로드해 실행합니다.
+2. [Releases](https://github.com/M1NUT3M4N/tactical-headset/releases)에서 `Tactical_Headset_v0.19.exe`를 다운로드해 실행합니다.
 3. 앱의 `출력 설정` 옆 **볼륨믹서 아이콘**을 눌러 Windows 볼륨믹서를 엽니다.
 4. 소리를 제한할 앱의 출력 장치를 **`CABLE Input(VB-Audio Virtual Cable)`** 으로 지정합니다 (입력 장치는 기본값 유지).
 5. 그래프에서 노란 선(`상한`)과 하늘 선(`증폭`)을 드래그하거나 마우스 휠로 원하는 dB에 맞춥니다.
@@ -51,7 +52,7 @@
 cargo test
 .\build_exe.bat
 ```
-빌드가 완료되면 `dist\Tactical_Headset_v0.18.exe`가 생성됩니다.
+빌드가 완료되면 `dist\Tactical_Headset_v0.19.exe`가 생성됩니다.
 
 ## 프로젝트 구조
 

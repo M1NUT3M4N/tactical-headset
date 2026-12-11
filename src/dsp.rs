@@ -5,7 +5,9 @@
 //! - Stage 2: Exact Block-Reduced O(N) 5.0 ms Lookahead + 2.5 ms FIR Mastering Brickwall (0.000 dB overshoot)
 //! - Zero heap allocations on the audio callback hot path.
 
-use crate::config::LimiterSettings;
+use crate::config::DspParams;
+use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -220,6 +222,78 @@ impl AudioRingBuffer {
             }
         }
     }
+}
+
+/// Wait-free SPSC producer owned exclusively by the WASAPI capture thread (zero locks, zero allocs).
+pub struct LockFreeAudioWriter {
+    prod: HeapProd<StereoFrame>,
+    pub overflows: u64,
+}
+
+impl LockFreeAudioWriter {
+    #[inline]
+    pub fn write(&mut self, frames: &[StereoFrame]) {
+        if frames.is_empty() {
+            return;
+        }
+        let pushed = self.prod.push_slice(frames);
+        if pushed < frames.len() {
+            self.overflows += 1;
+        }
+    }
+}
+
+/// Lock-free SPSC consumer owned exclusively by the WASAPI render thread.
+///
+/// Drains incoming frames from the wait-free `ringbuf` into a thread-private `AudioRingBuffer`
+/// (zero Mutex contention!) where the critically-damped midpoint PI controller runs.
+pub struct LockFreeAudioReader {
+    cons: HeapCons<StereoFrame>,
+    drain_scratch: Vec<StereoFrame>,
+    local_ring: AudioRingBuffer,
+}
+
+impl LockFreeAudioReader {
+    #[inline]
+    pub fn read_into(&mut self, out: &mut [StereoFrame]) {
+        loop {
+            let n = self.cons.pop_slice(&mut self.drain_scratch);
+            if n == 0 {
+                break;
+            }
+            self.local_ring.write(&self.drain_scratch[..n]);
+            if n < self.drain_scratch.len() {
+                break;
+            }
+        }
+        self.local_ring.read_into(out);
+    }
+
+    pub fn underflows(&self) -> u64 {
+        self.local_ring.underflows
+    }
+
+    pub fn overflows(&self) -> u64 {
+        self.local_ring.overflows
+    }
+}
+
+pub fn create_lockfree_audio_pipe(
+    sample_rate: u32,
+    capacity_ms: f32,
+    target_cushion_ms: f32,
+) -> (LockFreeAudioWriter, LockFreeAudioReader) {
+    let sr = sample_rate.max(8000) as f64;
+    let spsc_cap = ((sr * capacity_ms as f64 / 1000.0).round() as usize).max(8192);
+    let rb = HeapRb::<StereoFrame>::new(spsc_cap);
+    let (prod, cons) = rb.split();
+    let writer = LockFreeAudioWriter { prod, overflows: 0 };
+    let reader = LockFreeAudioReader {
+        cons,
+        drain_scratch: vec![[0.0, 0.0]; 2048],
+        local_ring: AudioRingBuffer::new(sample_rate, capacity_ms, target_cushion_ms),
+    };
+    (writer, reader)
 }
 
 /// Built-in 129-tap Windowed-Sinc FIR Adaptive Tinnitus Suppressor (-45 dB on 2.2-15 kHz rings).
@@ -644,7 +718,7 @@ impl BrickwallDspProcessor {
     pub fn process_block(
         &mut self,
         in_block: &[StereoFrame],
-        cfg: &LimiterSettings,
+        cfg: &DspParams,
         headset_offset_db: f32,
         compute_telemetry: bool,
     ) -> (&[StereoFrame], BlockMetrics) {
@@ -979,13 +1053,12 @@ mod tests {
     #[test]
     fn test_brickwall_zero_overshoot_and_upward_boost() {
         let mut dsp = BrickwallDspProcessor::new(48000, LOOKAHEAD_MS);
-        let cfg = LimiterSettings {
+        let cfg = DspParams {
             enabled: true,
             ceiling_db: -18.0,
             floor_db: -34.0,
             recovery_ms: 300.0,
             ratio: 100.0,
-            ..Default::default()
         };
         let ceil_lin = 10.0f32.powf(-18.0 / 20.0);
 
@@ -1034,5 +1107,45 @@ mod tests {
         }
         let atten_db = 20.0 * (in_rms / out_rms.max(1e-9)).log10();
         assert!(atten_db > 32.0, "expected >32 dB notch attenuation on 10.3 kHz ring, got {atten_db:.1} dB");
+    }
+
+    #[test]
+    fn test_lockfree_spsc_pipe_two_thread_concurrent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut tx, mut rx) = create_lockfree_audio_pipe(48000, 220.0, 15.0);
+        let written = std::sync::Arc::new(AtomicUsize::new(0));
+        let consumed = std::sync::Arc::new(AtomicUsize::new(0));
+        let w_clone = std::sync::Arc::clone(&written);
+        let c_clone = std::sync::Arc::clone(&consumed);
+
+        let producer = std::thread::spawn(move || {
+            let blk = vec![[0.25f32, -0.25f32]; 480];
+            for i in 0usize..800 {
+                // Keep producer within 3 blocks ahead of consumer (simulating real-time WASAPI cadence)
+                while i.saturating_sub(c_clone.load(Ordering::Acquire)) > 3 {
+                    std::thread::yield_now();
+                }
+                tx.write(&blk);
+                w_clone.store(i + 1, Ordering::Release);
+            }
+            tx.overflows
+        });
+
+        let mut out = vec![[0.0f32, 0.0f32]; 480];
+        let mut non_zero = 0usize;
+        for i in 0usize..798 {
+            while written.load(Ordering::Acquire) < i + 2 {
+                std::thread::yield_now();
+            }
+            rx.read_into(&mut out);
+            consumed.store(i + 1, Ordering::Release);
+            if out[240][0].abs() > 0.1 {
+                non_zero += 1;
+            }
+        }
+        let tx_of = producer.join().unwrap();
+        assert_eq!(tx_of, 0, "producer should have 0 overflows");
+        assert_eq!(rx.underflows(), 0, "consumer should have 0 underflows");
+        assert!(non_zero > 750, "consumer should receive >750 active blocks cleanly, got {non_zero}");
     }
 }

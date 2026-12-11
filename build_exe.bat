@@ -1,13 +1,13 @@
 @echo off
 cd /d "%~dp0"
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
-echo Building Tactical_Headset_v0.18.exe (Zero-GPU Pure Rust Native) ...
+echo Building Tactical_Headset_v0.19.exe (Zero-GPU Lock-Free Pure Rust) ...
 cargo build --release
 if %ERRORLEVEL% EQU 0 (
     if not exist "dist" mkdir "dist"
-    copy /Y "target\release\tactical_headset.exe" "dist\Tactical_Headset_v0.18.exe" >nul
+    copy /Y "target\release\tactical_headset.exe" "dist\Tactical_Headset_v0.19.exe" >nul
     echo.
-    echo Build complete: dist\Tactical_Headset_v0.18.exe
+    echo Build complete: dist\Tactical_Headset_v0.19.exe
 ) else (
     echo Build failed!
 )

@@ -11,8 +11,11 @@ use crate::audio_device::{
     find_vbcable_input_endpoint, get_device_by_id, list_non_vbcable_playback_names,
     EndpointVolumeWatcher,
 };
-use crate::config::LimiterSettings;
-use crate::dsp::{AudioRingBuffer, BrickwallDspProcessor, StereoFrame, FLOOR_DB, LOOKAHEAD_MS};
+use crate::config::{DspParams, LimiterSettings};
+use crate::dsp::{
+    create_lockfree_audio_pipe, BrickwallDspProcessor, LockFreeAudioReader, LockFreeAudioWriter,
+    StereoFrame, FLOOR_DB, LOOKAHEAD_MS,
+};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -127,12 +130,55 @@ impl Default for ScanState {
     }
 }
 
+/// Wait-free, zero-allocation atomic store for DSP scalar parameters.
+struct AtomicDspParams {
+    enabled: AtomicBool,
+    ceiling_db: AtomicU32,
+    floor_db: AtomicU32,
+    recovery_ms: AtomicU32,
+    ratio: AtomicU32,
+}
+
+impl AtomicDspParams {
+    fn new(p: DspParams) -> Self {
+        Self {
+            enabled: AtomicBool::new(p.enabled),
+            ceiling_db: AtomicU32::new(p.ceiling_db.to_bits()),
+            floor_db: AtomicU32::new(p.floor_db.to_bits()),
+            recovery_ms: AtomicU32::new(p.recovery_ms.to_bits()),
+            ratio: AtomicU32::new(p.ratio.to_bits()),
+        }
+    }
+
+    #[inline]
+    fn store(&self, p: DspParams) {
+        self.ceiling_db.store(p.ceiling_db.to_bits(), Ordering::Relaxed);
+        self.floor_db.store(p.floor_db.to_bits(), Ordering::Relaxed);
+        self.recovery_ms.store(p.recovery_ms.to_bits(), Ordering::Relaxed);
+        self.ratio.store(p.ratio.to_bits(), Ordering::Relaxed);
+        self.enabled.store(p.enabled, Ordering::Release);
+    }
+
+    #[inline]
+    fn load(&self) -> DspParams {
+        let enabled = self.enabled.load(Ordering::Acquire);
+        DspParams {
+            enabled,
+            ceiling_db: f32::from_bits(self.ceiling_db.load(Ordering::Relaxed)),
+            floor_db: f32::from_bits(self.floor_db.load(Ordering::Relaxed)),
+            recovery_ms: f32::from_bits(self.recovery_ms.load(Ordering::Relaxed)),
+            ratio: f32::from_bits(self.ratio.load(Ordering::Relaxed)),
+        }
+    }
+}
+
 struct SharedState {
     settings: Mutex<LimiterSettings>,
+    dsp_params: AtomicDspParams,
     telemetry: Mutex<TelemetrySnapshot>,
     live: Mutex<LiveMetrics>,
+    scan_active: AtomicBool,
     scan: Mutex<ScanState>,
-    ring: Mutex<Option<AudioRingBuffer>>,
     headset_offset_db_bits: AtomicU32,
     graph_active: AtomicBool,
     stop_all: AtomicBool,
@@ -171,16 +217,18 @@ pub struct LimiterEngine {
 impl LimiterEngine {
     pub fn new(initial: LimiterSettings) -> Self {
         let cfg = initial.clamped();
+        let dsp_p = cfg.dsp_params();
         let shared = Arc::new(SharedState {
             settings: Mutex::new(cfg.clone()),
+            dsp_params: AtomicDspParams::new(dsp_p),
             telemetry: Mutex::new(TelemetrySnapshot {
                 ceiling_db: cfg.ceiling_db,
                 floor_db: cfg.floor_db,
                 ..Default::default()
             }),
             live: Mutex::new(LiveMetrics::default()),
+            scan_active: AtomicBool::new(false),
             scan: Mutex::new(ScanState::default()),
-            ring: Mutex::new(None),
             headset_offset_db_bits: AtomicU32::new(0.0f32.to_bits()),
             graph_active: AtomicBool::new(cfg.graph_enabled),
             stop_all: AtomicBool::new(false),
@@ -223,6 +271,7 @@ impl LimiterEngine {
 
     pub fn update_settings(&self, new_cfg: LimiterSettings) {
         let clamped = new_cfg.clamped();
+        self.shared.dsp_params.store(clamped.dsp_params());
         self.shared
             .graph_active
             .store(clamped.graph_enabled, Ordering::Relaxed);
@@ -280,9 +329,11 @@ impl LimiterEngine {
             sc.start_uf = uf;
             sc.start_of = of;
         }
+        self.shared.scan_active.store(true, Ordering::Release);
     }
 
     pub fn finish_buffer_scan(&self) -> (i32, f32) {
+        self.shared.scan_active.store(false, Ordering::Release);
         let uf_now = self.shared.total_uf.load(Ordering::Relaxed);
         let of_now = self.shared.total_of.load(Ordering::Relaxed);
         let (jitter, uf_delta, of_delta) = if let Ok(mut sc) = self.shared.scan.lock() {
@@ -460,9 +511,7 @@ fn open_wasapi_pair(
     let sr = chosen_sr.ok_or_else(|| format!("DSP 스트림 오류: {last_err}"))?;
     shared.active_sr.store(sr, Ordering::Relaxed);
     shared.active_buffer_ms.store(buf_ms as u32, Ordering::Relaxed);
-    if let Ok(mut r) = shared.ring.lock() {
-        *r = Some(AudioRingBuffer::new(sr, ring_cap_ms, buf_ms as f32));
-    }
+    let (pipe_tx, pipe_rx) = create_lockfree_audio_pipe(sr, ring_cap_ms, buf_ms as f32);
     shared.stream_stop.store(false, Ordering::SeqCst);
 
     let cap_id_owned = cap_id.to_string();
@@ -472,12 +521,12 @@ fn open_wasapi_pair(
 
     let cap_thread = thread::Builder::new()
         .name("WasapiCaptureDsp".into())
-        .spawn(move || run_capture_loop(sh_cap, cap_id_owned, sr, hns_duration))
+        .spawn(move || run_capture_loop(sh_cap, cap_id_owned, sr, hns_duration, pipe_tx))
         .map_err(|e| e.to_string())?;
 
     let ren_thread = thread::Builder::new()
         .name("WasapiRenderOut".into())
-        .spawn(move || run_render_loop(sh_ren, ren_id_owned, sr, hns_duration))
+        .spawn(move || run_render_loop(sh_ren, ren_id_owned, sr, hns_duration, pipe_rx))
         .map_err(|e| e.to_string())?;
 
     Ok(ActiveStreams {
@@ -487,7 +536,13 @@ fn open_wasapi_pair(
     })
 }
 
-fn run_capture_loop(shared: Arc<SharedState>, cap_id: String, sr: u32, hns_duration: i64) {
+fn run_capture_loop(
+    shared: Arc<SharedState>,
+    cap_id: String,
+    sr: u32,
+    hns_duration: i64,
+    mut pipe_tx: LockFreeAudioWriter,
+) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -562,37 +617,35 @@ fn run_capture_loop(shared: Arc<SharedState>, cap_id: String, sr: u32, hns_durat
                         continue;
                     }
 
-                    // Manual jitter scan sampling (zero cost when inactive)
-                    if let Ok(mut sc) = shared.scan.try_lock() {
-                        if sc.active {
-                            let now = Instant::now();
-                            if let Some(prev) = sc.in_last {
-                                let expected_ms = nf as f32 * 1000.0 / sr as f32;
-                                let gap_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
-                                let jit = (gap_ms - expected_ms).abs();
-                                if jit > sc.max_jitter_ms {
-                                    sc.max_jitter_ms = jit;
+                    // Manual jitter scan sampling (single atomic check = zero lock cost when inactive)
+                    if shared.scan_active.load(Ordering::Relaxed) {
+                        if let Ok(mut sc) = shared.scan.try_lock() {
+                            if sc.active {
+                                let now = Instant::now();
+                                if let Some(prev) = sc.in_last {
+                                    let expected_ms = nf as f32 * 1000.0 / sr as f32;
+                                    let gap_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+                                    let jit = (gap_ms - expected_ms).abs();
+                                    if jit > sc.max_jitter_ms {
+                                        sc.max_jitter_ms = jit;
+                                    }
                                 }
+                                sc.in_last = Some(now);
                             }
-                            sc.in_last = Some(now);
                         }
                     }
 
-                    let cfg = shared
-                        .settings
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
+                    // Wait-free atomic load (zero Mutex, zero String clone, zero heap allocation!)
+                    let cfg = shared.dsp_params.load();
                     let want_tel = shared.graph_active.load(Ordering::Relaxed);
                     let offset_db = shared.headset_offset_db();
 
                     let (y_out, metrics) = dsp.process_block(&in_scratch[..nf], &cfg, offset_db, want_tel);
 
-                    if let Ok(mut ring_guard) = shared.ring.lock() {
-                        if let Some(ref mut ring) = *ring_guard {
-                            ring.write(y_out);
-                            shared.total_of.store(ring.overflows, Ordering::Relaxed);
-                        }
+                    // Wait-free SPSC ringbuf push (zero Mutex contention with render thread!)
+                    pipe_tx.write(y_out);
+                    if pipe_tx.overflows > 0 {
+                        shared.total_of.store(pipe_tx.overflows, Ordering::Relaxed);
                     }
 
                     if want_tel {
@@ -621,7 +674,13 @@ fn run_capture_loop(shared: Arc<SharedState>, cap_id: String, sr: u32, hns_durat
     }
 }
 
-fn run_render_loop(shared: Arc<SharedState>, ren_id: String, sr: u32, hns_duration: i64) {
+fn run_render_loop(
+    shared: Arc<SharedState>,
+    ren_id: String,
+    sr: u32,
+    hns_duration: i64,
+    mut pipe_rx: LockFreeAudioReader,
+) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -674,32 +733,34 @@ fn run_render_loop(shared: Arc<SharedState>, ren_id: String, sr: u32, hns_durati
                     continue;
                 }
 
-                if let Ok(mut sc) = shared.scan.try_lock() {
-                    if sc.active {
-                        let now = Instant::now();
-                        if let Some(prev) = sc.out_last {
-                            let expected_ms = avail as f32 * 1000.0 / sr as f32;
-                            let gap_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
-                            let jit = (gap_ms - expected_ms).abs();
-                            if jit > sc.max_jitter_ms {
-                                sc.max_jitter_ms = jit;
+                if shared.scan_active.load(Ordering::Relaxed) {
+                    if let Ok(mut sc) = shared.scan.try_lock() {
+                        if sc.active {
+                            let now = Instant::now();
+                            if let Some(prev) = sc.out_last {
+                                let expected_ms = avail as f32 * 1000.0 / sr as f32;
+                                let gap_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+                                let jit = (gap_ms - expected_ms).abs();
+                                if jit > sc.max_jitter_ms {
+                                    sc.max_jitter_ms = jit;
+                                }
                             }
+                            sc.out_last = Some(now);
                         }
-                        sc.out_last = Some(now);
                     }
                 }
 
                 if let Ok(ptr) = render.GetBuffer(avail) {
                     let dst = std::slice::from_raw_parts_mut(ptr as *mut StereoFrame, avail as usize);
-                    if let Ok(mut ring_guard) = shared.ring.lock() {
-                        if let Some(ref mut ring) = *ring_guard {
-                            ring.read_into(dst);
-                            shared.total_uf.store(ring.underflows, Ordering::Relaxed);
-                        } else {
-                            dst.fill([0.0, 0.0]);
-                        }
-                    } else {
-                        dst.fill([0.0, 0.0]);
+                    // Lock-free SPSC drain + thread-private midpoint PI resampler (zero Mutex!)
+                    pipe_rx.read_into(dst);
+                    let uf = pipe_rx.underflows();
+                    if uf > 0 {
+                        shared.total_uf.store(uf, Ordering::Relaxed);
+                    }
+                    let rx_of = pipe_rx.overflows();
+                    if rx_of > 0 {
+                        shared.total_of.fetch_max(rx_of, Ordering::Relaxed);
                     }
                     let _ = render.ReleaseBuffer(avail, 0);
                 }
@@ -811,7 +872,8 @@ fn run_manager(shared: Arc<SharedState>) {
             );
         }
 
-        if last_vol_poll.elapsed() >= Duration::from_secs(1) {
+        // Low-frequency safe headset volume polling (3s, zero COM callback crash risk)
+        if last_vol_poll.elapsed() >= Duration::from_secs(3) {
             last_vol_poll = Instant::now();
             let cur = shared.headset_offset_db();
             shared.set_headset_offset_db(vol_watcher.get_level_db(cur));
@@ -872,7 +934,7 @@ fn run_manager(shared: Arc<SharedState>) {
         let wait_dur = if graph_on {
             Duration::from_millis(66)
         } else {
-            Duration::from_secs(1)
+            Duration::from_secs(3)
         };
         let (lock, cv) = &shared.wakeup;
         if let Ok(mut guard) = lock.lock() {

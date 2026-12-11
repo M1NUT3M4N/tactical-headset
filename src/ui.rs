@@ -1,4 +1,4 @@
-//! Flat architectural dark UI for Tactical Headset v0.18 (Zero-GPU pure CPU egui).
+//! Flat architectural dark UI for Tactical Headset v0.19 (Zero-GPU Lock-Free Pure Rust).
 //!
 //! Design rules preserved 100%:
 //! - Embedded Pretendard typography (zero external font files)
@@ -194,6 +194,7 @@ impl TacticalHeadsetApp {
                 output_device: String::new(),
                 always_on_top: false,
                 graph_enabled: true,
+                ..Default::default()
             }
         } else {
             load_settings(&cfg_path)
@@ -300,6 +301,21 @@ impl TacticalHeadsetApp {
         } else {
             // TRUE ZERO REPAINT when graph is OFF and DSP is healthy!
             None
+        }
+    }
+
+    pub fn set_window_size(&mut self, logical_w: f32, logical_h: f32) {
+        if self.preview_mode {
+            return;
+        }
+        let w = logical_w.clamp(crate::config::MIN_WIN_WIDTH, 3840.0);
+        let h = logical_h.clamp(crate::config::MIN_WIN_HEIGHT, 2160.0);
+        if (w - self.settings.window_width).abs() >= 1.0
+            || (h - self.settings.window_height).abs() >= 1.0
+        {
+            self.settings.window_width = w;
+            self.settings.window_height = h;
+            self.dirty_since = Some(Instant::now());
         }
     }
 
@@ -635,7 +651,7 @@ impl TacticalHeadsetApp {
 
     fn draw_oscilloscope(&mut self, ui: &mut Ui) {
         let avail_w = ui.available_width();
-        let graph_h = (ui.available_height() - 198.0).clamp(145.0, 236.0);
+        let graph_h = (ui.available_height() - 198.0).max(145.0);
         let (outer_rect, resp) =
             ui.allocate_exact_size(Vec2::new(avail_w, graph_h), Sense::click_and_drag());
         let painter = ui.painter_at(outer_rect);

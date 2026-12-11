@@ -4,8 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "v0.18";
-pub const APP_TITLE: &str = "Tactical Headset v0.18";
+pub const APP_VERSION: &str = "v0.19";
+pub const APP_TITLE: &str = "Tactical Headset v0.19";
+
+pub const DEFAULT_WIN_WIDTH: f32 = 780.0;
+pub const DEFAULT_WIN_HEIGHT: f32 = 490.0;
+pub const MIN_WIN_WIDTH: f32 = 620.0;
+pub const MIN_WIN_HEIGHT: f32 = 415.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -19,6 +24,40 @@ pub struct LimiterSettings {
     pub output_device: String,
     pub always_on_top: bool,
     pub graph_enabled: bool,
+    pub window_width: f32,
+    pub window_height: f32,
+}
+
+/// Zero-allocation, `Copy`-only subset of settings read on the real-time WASAPI audio thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DspParams {
+    pub enabled: bool,
+    pub ceiling_db: f32,
+    pub floor_db: f32,
+    pub recovery_ms: f32,
+    pub ratio: f32,
+}
+
+impl DspParams {
+    pub fn hold_ms(&self) -> f32 {
+        (self.recovery_ms * 0.27).min(150.0)
+    }
+
+    pub fn release_ms(&self) -> f32 {
+        (self.recovery_ms - self.hold_ms()).max(35.0)
+    }
+}
+
+impl From<&LimiterSettings> for DspParams {
+    fn from(s: &LimiterSettings) -> Self {
+        Self {
+            enabled: s.enabled,
+            ceiling_db: s.ceiling_db,
+            floor_db: s.floor_db,
+            recovery_ms: s.recovery_ms,
+            ratio: s.ratio,
+        }
+    }
 }
 
 impl Default for LimiterSettings {
@@ -33,6 +72,8 @@ impl Default for LimiterSettings {
             output_device: String::new(),
             always_on_top: false,
             graph_enabled: true,
+            window_width: DEFAULT_WIN_WIDTH,
+            window_height: DEFAULT_WIN_HEIGHT,
         }
     }
 }
@@ -46,15 +87,19 @@ impl LimiterSettings {
         let snapped = ((self.buffer_ms as f32 / 5.0).round() as i32) * 5;
         self.buffer_ms = snapped.clamp(15, 100);
         self.output_device = self.output_device.trim().to_string();
+        if !self.window_width.is_finite() || self.window_width < MIN_WIN_WIDTH {
+            self.window_width = DEFAULT_WIN_WIDTH;
+        }
+        if !self.window_height.is_finite() || self.window_height < MIN_WIN_HEIGHT {
+            self.window_height = DEFAULT_WIN_HEIGHT;
+        }
+        self.window_width = self.window_width.clamp(MIN_WIN_WIDTH, 3840.0);
+        self.window_height = self.window_height.clamp(MIN_WIN_HEIGHT, 2160.0);
         self
     }
 
-    pub fn hold_ms(&self) -> f32 {
-        (self.recovery_ms * 0.27).min(150.0)
-    }
-
-    pub fn release_ms(&self) -> f32 {
-        (self.recovery_ms - self.hold_ms()).max(35.0)
+    pub fn dsp_params(&self) -> DspParams {
+        DspParams::from(self)
     }
 }
 
@@ -79,5 +124,36 @@ pub fn save_settings(settings: &LimiterSettings, path: &Path) {
     let clean = settings.clone().clamped();
     if let Ok(json) = serde_json::to_string_pretty(&clean) {
         let _ = fs::write(path, json);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_window_size_persistence_and_legacy_json_compat() {
+        // Legacy v0.18 JSON without window_width/window_height loads safely with defaults
+        let legacy = r#"{"enabled":true,"ceiling_db":-22.0,"buffer_ms":15}"#;
+        let parsed: LimiterSettings = serde_json::from_str::<LimiterSettings>(legacy).unwrap().clamped();
+        assert_eq!(parsed.window_width, DEFAULT_WIN_WIDTH);
+        assert_eq!(parsed.window_height, DEFAULT_WIN_HEIGHT);
+
+        // Custom resized window round-trips cleanly and clamps out-of-range values
+        let mut s = LimiterSettings::default();
+        s.window_width = 960.0;
+        s.window_height = 640.0;
+        let json = serde_json::to_string(&s.clamped()).unwrap();
+        let loaded: LimiterSettings = serde_json::from_str::<LimiterSettings>(&json).unwrap().clamped();
+        assert_eq!(loaded.window_width, 960.0);
+        assert_eq!(loaded.window_height, 640.0);
+
+        // Zero / corrupted size resets safely to default
+        let mut bad = LimiterSettings::default();
+        bad.window_width = 0.0;
+        bad.window_height = f32::NAN;
+        let fixed = bad.clamped();
+        assert_eq!(fixed.window_width, DEFAULT_WIN_WIDTH);
+        assert_eq!(fixed.window_height, DEFAULT_WIN_HEIGHT);
     }
 }

@@ -7,7 +7,10 @@ mod engine;
 mod sw_render;
 mod ui;
 
-use crate::config::APP_TITLE;
+use crate::config::{
+    config_path, load_settings, APP_TITLE, DEFAULT_WIN_HEIGHT, DEFAULT_WIN_WIDTH, MIN_WIN_HEIGHT,
+    MIN_WIN_WIDTH,
+};
 use crate::sw_render::CpuEguiRenderer;
 use crate::ui::{decode_embedded_icon_rgba, save_xrgb_png, TacticalHeadsetApp, BG_MAIN};
 use std::num::NonZeroU32;
@@ -157,10 +160,17 @@ impl ApplicationHandler for WindowHost {
         let (rgba, w, h) = decode_embedded_icon_rgba();
         let icon = Icon::from_rgba(rgba, w, h).ok();
 
+        let (init_w, init_h) = if self.preview_out.is_some() {
+            (DEFAULT_WIN_WIDTH as f64, DEFAULT_WIN_HEIGHT as f64)
+        } else {
+            let saved = load_settings(&config_path());
+            (saved.window_width as f64, saved.window_height as f64)
+        };
+
         let attrs = Window::default_attributes()
             .with_title(APP_TITLE)
-            .with_inner_size(LogicalSize::new(780.0, 490.0))
-            .with_min_inner_size(LogicalSize::new(620.0, 415.0))
+            .with_inner_size(LogicalSize::new(init_w, init_h))
+            .with_min_inner_size(LogicalSize::new(MIN_WIN_WIDTH as f64, MIN_WIN_HEIGHT as f64))
             .with_window_icon(icon);
 
         let window = Rc::new(event_loop.create_window(attrs).expect("create window"));
@@ -209,7 +219,20 @@ impl ApplicationHandler for WindowHost {
                 }
                 event_loop.exit();
             }
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(_) => {
+            WindowEvent::Resized(phys_size) => {
+                if phys_size.width > 0 && phys_size.height > 0 {
+                    if let (Some(window), Some(app)) = (self.window.as_ref(), self.app.as_mut()) {
+                        if !window.is_minimized().unwrap_or(false) {
+                            let scale = window.scale_factor().max(0.5);
+                            let lw = (phys_size.width as f64 / scale).round() as f32;
+                            let lh = (phys_size.height as f64 / scale).round() as f32;
+                            app.set_window_size(lw, lh);
+                        }
+                    }
+                }
+                self.needs_redraw = true;
+            }
+            WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(_) => {
                 self.needs_redraw = true;
             }
             WindowEvent::RedrawRequested => {
@@ -287,7 +310,7 @@ fn main() {
 
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(
-            w!("Utility.TacticalHeadset.018").as_ptr(),
+            w!("Utility.TacticalHeadset.019").as_ptr(),
         ));
     }
 
