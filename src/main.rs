@@ -16,7 +16,7 @@ use crate::ui::{decode_embedded_icon_rgba, save_xrgb_png, TacticalHeadsetApp, BG
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -26,7 +26,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{Icon, Window, WindowId, WindowLevel};
+use winit::window::{Icon, Window, WindowId};
 
 struct InstanceGuard(HANDLE);
 
@@ -56,6 +56,7 @@ fn acquire_single_instance_mutex() -> Result<Option<InstanceGuard>, ()> {
 
 struct WindowHost {
     preview_out: Option<PathBuf>,
+    preview_size: Option<(f64, f64)>,
     window: Option<Rc<Window>>,
     _sb_ctx: Option<softbuffer::Context<Rc<Window>>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -65,13 +66,15 @@ struct WindowHost {
     app: Option<TacticalHeadsetApp>,
     needs_redraw: bool,
     next_frame_at: Instant,
+    created_at: Instant,
     preview_frames: u32,
 }
 
 impl WindowHost {
-    fn new(preview_out: Option<PathBuf>) -> Self {
+    fn new(preview_out: Option<PathBuf>, preview_size: Option<(f64, f64)>) -> Self {
         Self {
             preview_out,
+            preview_size,
             window: None,
             _sb_ctx: None,
             surface: None,
@@ -81,7 +84,22 @@ impl WindowHost {
             app: None,
             needs_redraw: true,
             next_frame_at: Instant::now(),
+            created_at: Instant::now(),
             preview_frames: 0,
+        }
+    }
+
+    fn capture_current_window_size(&mut self) {
+        if let (Some(window), Some(app)) = (self.window.as_ref(), self.app.as_mut()) {
+            if !window.is_minimized().unwrap_or(false) {
+                let phys = window.inner_size();
+                if phys.width > 0 && phys.height > 0 {
+                    let scale = window.scale_factor().max(0.5);
+                    let lw = (phys.width as f64 / scale).round() as f32;
+                    let lh = (phys.height as f64 / scale).round() as f32;
+                    app.set_window_size(lw, lh);
+                }
+            }
         }
     }
 
@@ -107,14 +125,6 @@ impl WindowHost {
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             app.render(ctx);
         });
-
-        if let Some(on_top) = app.always_on_top_changed.take() {
-            window.set_window_level(if on_top {
-                WindowLevel::AlwaysOnTop
-            } else {
-                WindowLevel::Normal
-            });
-        }
 
         ew.handle_platform_output(window, full_output.platform_output);
         self.renderer.update_textures(&full_output.textures_delta);
@@ -160,7 +170,9 @@ impl ApplicationHandler for WindowHost {
         let (rgba, w, h) = decode_embedded_icon_rgba();
         let icon = Icon::from_rgba(rgba, w, h).ok();
 
-        let (init_w, init_h) = if self.preview_out.is_some() {
+        let (init_w, init_h) = if let Some((pw, ph)) = self.preview_size {
+            (pw, ph)
+        } else if self.preview_out.is_some() {
             (DEFAULT_WIN_WIDTH as f64, DEFAULT_WIN_HEIGHT as f64)
         } else {
             let saved = load_settings(&config_path());
@@ -174,6 +186,9 @@ impl ApplicationHandler for WindowHost {
             .with_window_icon(icon);
 
         let window = Rc::new(event_loop.create_window(attrs).expect("create window"));
+        // Enforce exact logical size after Windows assigns final monitor Per-Monitor-V2 DPI
+        let _ = window.request_inner_size(LogicalSize::new(init_w, init_h));
+
         let sb_ctx = softbuffer::Context::new(Rc::clone(&window)).expect("softbuffer context");
         let surface = softbuffer::Surface::new(&sb_ctx, Rc::clone(&window)).expect("softbuffer surface");
 
@@ -186,14 +201,7 @@ impl ApplicationHandler for WindowHost {
             None,
         );
 
-        let mut app = TacticalHeadsetApp::new(&self.egui_ctx, self.preview_out.is_some());
-        if let Some(on_top) = app.always_on_top_changed.take() {
-            window.set_window_level(if on_top {
-                WindowLevel::AlwaysOnTop
-            } else {
-                WindowLevel::Normal
-            });
-        }
+        let app = TacticalHeadsetApp::new(&self.egui_ctx, self.preview_out.is_some());
 
         window.request_redraw();
         self.window = Some(window);
@@ -201,6 +209,7 @@ impl ApplicationHandler for WindowHost {
         self.surface = Some(surface);
         self.egui_winit = Some(ew);
         self.app = Some(app);
+        self.created_at = Instant::now();
         self.needs_redraw = true;
     }
 
@@ -214,13 +223,18 @@ impl ApplicationHandler for WindowHost {
 
         match event {
             WindowEvent::CloseRequested => {
+                self.capture_current_window_size();
                 if let Some(ref mut app) = self.app {
                     app.shutdown();
                 }
                 event_loop.exit();
             }
             WindowEvent::Resized(phys_size) => {
-                if phys_size.width > 0 && phys_size.height > 0 {
+                // Ignore initial Win32 window-creation / DPI-negotiation resize burst
+                if self.created_at.elapsed() >= Duration::from_millis(250)
+                    && phys_size.width > 0
+                    && phys_size.height > 0
+                {
                     if let (Some(window), Some(app)) = (self.window.as_ref(), self.app.as_mut()) {
                         if !window.is_minimized().unwrap_or(false) {
                             let scale = window.scale_factor().max(0.5);
@@ -240,6 +254,13 @@ impl ApplicationHandler for WindowHost {
                 self.render_frame(event_loop);
             }
             _ => {}
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.capture_current_window_size();
+        if let Some(ref mut app) = self.app {
+            app.shutdown();
         }
     }
 
@@ -307,10 +328,14 @@ fn main() {
         .windows(2)
         .find(|w| w[0] == "--capture-preview")
         .map(|w| PathBuf::from(&w[1]));
+    let preview_size = args
+        .windows(3)
+        .find(|w| w[0] == "--preview-size")
+        .and_then(|w| Some((w[1].parse::<f64>().ok()?, w[2].parse::<f64>().ok()?)));
 
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(
-            w!("Utility.TacticalHeadset.019").as_ptr(),
+            w!("Utility.TacticalHeadset.020").as_ptr(),
         ));
     }
 
@@ -336,6 +361,6 @@ fn main() {
     };
 
     let event_loop = EventLoop::new().expect("create event loop");
-    let mut host = WindowHost::new(preview_out);
+    let mut host = WindowHost::new(preview_out, preview_size);
     let _ = event_loop.run_app(&mut host);
 }

@@ -1,4 +1,4 @@
-//! Flat architectural dark UI for Tactical Headset v0.19 (Zero-GPU Lock-Free Pure Rust).
+//! Flat architectural dark UI for Tactical Headset v0.20 (Zero-GPU Lock-Free Pure Rust).
 //!
 //! Design rules preserved 100%:
 //! - Embedded Pretendard typography (zero external font files)
@@ -163,11 +163,9 @@ pub struct TacticalHeadsetApp {
     telemetry: TelemetrySnapshot,
     dirty_since: Option<Instant>,
     show_help_popup: bool,
-    applied_always_on_top: bool,
 
     // Preview / screenshot verification mode (used only when --capture-preview is passed)
     preview_mode: bool,
-    pub always_on_top_changed: Option<bool>,
 }
 
 impl TacticalHeadsetApp {
@@ -188,11 +186,10 @@ impl TacticalHeadsetApp {
                 enabled: true,
                 ceiling_db: -20.0,
                 floor_db: -34.0,
-                recovery_ms: 300.0,
+                recovery_ms: 50.0,
                 ratio: 100.0,
                 buffer_ms: 15,
                 output_device: String::new(),
-                always_on_top: false,
                 graph_enabled: true,
                 ..Default::default()
             }
@@ -238,7 +235,7 @@ impl TacticalHeadsetApp {
                 };
                 history.push_back(sample);
             }
-            telemetry.device_name = "스피커 (Realtek USB Audio)".into();
+            telemetry.device_name = "스피커(Razer BlackShark V2 Pro)".into();
             telemetry.limiter_active = true;
             telemetry.dsp_ready = true;
             telemetry.standby_reason.clear();
@@ -248,7 +245,6 @@ impl TacticalHeadsetApp {
         }
 
         let applied_buffer_ms = settings.buffer_ms;
-        let always_on_top = settings.always_on_top;
 
         Self {
             cfg_path,
@@ -273,9 +269,7 @@ impl TacticalHeadsetApp {
             telemetry,
             dirty_since: None,
             show_help_popup: false,
-            applied_always_on_top: always_on_top,
             preview_mode,
-            always_on_top_changed: if always_on_top && !preview_mode { Some(true) } else { None },
         }
     }
 
@@ -360,7 +354,10 @@ impl TacticalHeadsetApp {
     }
 
     pub fn shutdown(&mut self) {
-        self.flush_save_if_due(true);
+        if !self.preview_mode {
+            save_settings(&self.settings, &self.cfg_path);
+            self.dirty_since = None;
+        }
         self.engine.stop();
     }
 
@@ -452,6 +449,10 @@ impl TacticalHeadsetApp {
                 );
             });
 
+            // Compute exact remaining horizontal space so right-side controls NEVER collide with title
+            let avail_right = ui.available_width();
+            let combo_w = (avail_right - 112.0).clamp(84.0, 260.0);
+
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -483,30 +484,6 @@ impl TacticalHeadsetApp {
                     self.mark_dirty();
                 }
 
-                // Always-on-top pin button
-                let pin_on = self.settings.always_on_top;
-                let (pin_bg, pin_border, pin_ico) = if pin_on {
-                    (Color32::from_rgb(0x29, 0x24, 0x1a), ACCENT_AMBER_DIM, ACCENT_AMBER)
-                } else {
-                    (BG_BTN, BORDER_CTRL, Color32::from_rgb(0x9f, 0xa8, 0x9c))
-                };
-                let pin_resp = draw_icon_button(ui, Vec2::new(28.0, 28.0), pin_bg, pin_border, |p, r| {
-                    paint_pin_icon(p, r, pin_ico);
-                })
-                .on_hover_text(if pin_on {
-                    "항상 위 고정 중 (클릭하여 해제)"
-                } else {
-                    "항상 위 고정"
-                });
-                if pin_resp.clicked() {
-                    self.settings.always_on_top = !self.settings.always_on_top;
-                    if self.settings.always_on_top != self.applied_always_on_top {
-                        self.applied_always_on_top = self.settings.always_on_top;
-                        self.always_on_top_changed = Some(self.applied_always_on_top);
-                    }
-                    self.mark_dirty();
-                }
-
                 // Graph ON/OFF button
                 let graph_on = self.settings.graph_enabled;
                 let (g_bg, g_border, g_ico) = if graph_on {
@@ -535,7 +512,7 @@ impl TacticalHeadsetApp {
 
                 ui.add_space(4.0);
 
-                // Output Device ComboBox
+                // Output Device ComboBox (strictly bounded to combo_w with pixel-accurate ellipsis)
                 let auto_label = if !self.telemetry.device_name.is_empty() && self.telemetry.device_name != "감지 중" {
                     format!("자동 ({})", self.telemetry.device_name)
                 } else {
@@ -546,6 +523,8 @@ impl TacticalHeadsetApp {
                 } else {
                     self.settings.output_device.clone()
                 };
+                let combo_font = FontId::new(11.5, FontFamily::Proportional);
+                let display_label = elide_text_to_width(ui, &selected_label, combo_font.clone(), (combo_w - 30.0).max(40.0));
 
                 let combo_id = Id::new("output_device_combo");
                 let is_open_now = ctx.memory(|m| m.is_popup_open(combo_id));
@@ -558,33 +537,41 @@ impl TacticalHeadsetApp {
                 self.combo_was_open = is_open_now;
 
                 let mut chosen_override: Option<String> = None;
-                let combo_resp = egui::ComboBox::from_id_salt("output_device_combo")
-                    .width(260.0)
-                    .truncate()
-                    .selected_text(
-                        RichText::new(&selected_label)
-                            .font(FontId::new(11.5, FontFamily::Proportional))
-                            .color(TEXT_BODY),
-                    )
-                    .show_ui(ui, |ui| {
-                        ui.set_min_width(250.0);
-                        if ui
-                            .selectable_label(self.settings.output_device.is_empty(), &auto_label)
-                            .clicked()
-                        {
-                            chosen_override = Some(String::new());
-                        }
-                        for dev in &self.output_devices {
-                            let sel = !self.settings.output_device.is_empty()
-                                && self.settings.output_device.eq_ignore_ascii_case(dev);
-                            if ui.selectable_label(sel, dev).clicked() {
-                                chosen_override = Some(dev.clone());
-                            }
-                        }
-                    });
-                combo_resp.response.on_hover_text(format!(
-                    "현재 출력: {selected_label}\n소리가 안 들리면 목록에서 실제 헤드셋/스피커를 직접 선택하세요."
-                ));
+                ui.allocate_ui_with_layout(
+                    Vec2::new(combo_w, 28.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(combo_w);
+                        ui.set_max_width(combo_w);
+                        let combo_resp = egui::ComboBox::from_id_salt("output_device_combo")
+                            .width(combo_w)
+                            .truncate()
+                            .selected_text(
+                                RichText::new(&display_label)
+                                    .font(combo_font)
+                                    .color(TEXT_BODY),
+                            )
+                            .show_ui(ui, |ui| {
+                                ui.set_min_width(250.0);
+                                if ui
+                                    .selectable_label(self.settings.output_device.is_empty(), &auto_label)
+                                    .clicked()
+                                {
+                                    chosen_override = Some(String::new());
+                                }
+                                for dev in &self.output_devices {
+                                    let sel = !self.settings.output_device.is_empty()
+                                        && self.settings.output_device.eq_ignore_ascii_case(dev);
+                                    if ui.selectable_label(sel, dev).clicked() {
+                                        chosen_override = Some(dev.clone());
+                                    }
+                                }
+                            });
+                        combo_resp.response.on_hover_text(format!(
+                            "현재 출력: {selected_label}\n소리가 안 들리면 목록에서 실제 헤드셋/스피커를 직접 선택하세요."
+                        ));
+                    },
+                );
 
                 if let Some(new_dev) = chosen_override {
                     if new_dev != self.settings.output_device {
@@ -651,7 +638,7 @@ impl TacticalHeadsetApp {
 
     fn draw_oscilloscope(&mut self, ui: &mut Ui) {
         let avail_w = ui.available_width();
-        let graph_h = (ui.available_height() - 198.0).max(145.0);
+        let graph_h = (ui.available_height() - 206.0).max(128.0);
         let (outer_rect, resp) =
             ui.allocate_exact_size(Vec2::new(avail_w, graph_h), Sense::click_and_drag());
         let painter = ui.painter_at(outer_rect);
@@ -1366,35 +1353,27 @@ fn paint_power_icon(p: &egui::Painter, r: Rect, col: Color32) {
     p.line_segment([Pos2::new(c.x, c.y - rad * 1.15), Pos2::new(c.x, c.y - rad * 0.05)], stroke);
 }
 
-fn paint_pin_icon(p: &egui::Painter, r: Rect, col: Color32) {
-    // Angled pushpin icon (crisp 45-degree tack)
-    let c = r.center();
-    let s = r.width().min(r.height()) * 0.45;
-    let stroke = Stroke::new(1.5_f32, col);
-    // Pin top cap
-    p.line_segment(
-        [Pos2::new(c.x + s * 0.05, c.y - s * 0.95), Pos2::new(c.x + s * 0.95, c.y - s * 0.05)],
-        stroke,
-    );
-    // Body converging to flange
-    p.line_segment(
-        [Pos2::new(c.x + s * 0.25, c.y - s * 0.75), Pos2::new(c.x - s * 0.35, c.y - s * 0.15)],
-        stroke,
-    );
-    p.line_segment(
-        [Pos2::new(c.x + s * 0.75, c.y - s * 0.25), Pos2::new(c.x + s * 0.15, c.y + s * 0.35)],
-        stroke,
-    );
-    // Flange
-    p.line_segment(
-        [Pos2::new(c.x - s * 0.55, c.y - s * 0.35), Pos2::new(c.x + s * 0.35, c.y + s * 0.55)],
-        stroke,
-    );
-    // Needle
-    p.line_segment(
-        [Pos2::new(c.x - s * 0.10, c.y + s * 0.10), Pos2::new(c.x - s * 0.90, c.y + s * 0.90)],
-        stroke,
-    );
+fn elide_text_to_width(ui: &Ui, text: &str, font: FontId, max_w: f32) -> String {
+    let p = ui.painter();
+    if p.layout_no_wrap(text.to_string(), font.clone(), TEXT_BODY).size().x <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push_str("...");
+        if p.layout_no_wrap(cand, font.clone(), TEXT_BODY).size().x <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push_str("...");
+    out
 }
 
 fn paint_wave_icon(p: &egui::Painter, r: Rect, col: Color32, active: bool) {

@@ -4,12 +4,12 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "v0.19";
-pub const APP_TITLE: &str = "Tactical Headset v0.19";
+pub const APP_VERSION: &str = "v0.20";
+pub const APP_TITLE: &str = "Tactical Headset v0.20";
 
 pub const DEFAULT_WIN_WIDTH: f32 = 780.0;
 pub const DEFAULT_WIN_HEIGHT: f32 = 490.0;
-pub const MIN_WIN_WIDTH: f32 = 620.0;
+pub const MIN_WIN_WIDTH: f32 = 580.0;
 pub const MIN_WIN_HEIGHT: f32 = 415.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -22,7 +22,6 @@ pub struct LimiterSettings {
     pub ratio: f32,
     pub buffer_ms: i32,
     pub output_device: String,
-    pub always_on_top: bool,
     pub graph_enabled: bool,
     pub window_width: f32,
     pub window_height: f32,
@@ -66,11 +65,10 @@ impl Default for LimiterSettings {
             enabled: true,
             ceiling_db: -18.0,
             floor_db: -60.0,
-            recovery_ms: 300.0,
+            recovery_ms: 50.0,
             ratio: 100.0,
             buffer_ms: 15,
             output_device: String::new(),
-            always_on_top: false,
             graph_enabled: true,
             window_width: DEFAULT_WIN_WIDTH,
             window_height: DEFAULT_WIN_HEIGHT,
@@ -87,14 +85,16 @@ impl LimiterSettings {
         let snapped = ((self.buffer_ms as f32 / 5.0).round() as i32) * 5;
         self.buffer_ms = snapped.clamp(15, 100);
         self.output_device = self.output_device.trim().to_string();
-        if !self.window_width.is_finite() || self.window_width < MIN_WIN_WIDTH {
+        if !self.window_width.is_finite() || self.window_width < 100.0 {
             self.window_width = DEFAULT_WIN_WIDTH;
+        } else {
+            self.window_width = self.window_width.clamp(MIN_WIN_WIDTH, 3840.0);
         }
-        if !self.window_height.is_finite() || self.window_height < MIN_WIN_HEIGHT {
+        if !self.window_height.is_finite() || self.window_height < 100.0 {
             self.window_height = DEFAULT_WIN_HEIGHT;
+        } else {
+            self.window_height = self.window_height.clamp(MIN_WIN_HEIGHT, 2160.0);
         }
-        self.window_width = self.window_width.clamp(MIN_WIN_WIDTH, 3840.0);
-        self.window_height = self.window_height.clamp(MIN_WIN_HEIGHT, 2160.0);
         self
     }
 
@@ -133,11 +133,20 @@ mod tests {
 
     #[test]
     fn test_window_size_persistence_and_legacy_json_compat() {
-        // Legacy v0.18 JSON without window_width/window_height loads safely with defaults
-        let legacy = r#"{"enabled":true,"ceiling_db":-22.0,"buffer_ms":15}"#;
+        // Legacy v0.18 JSON (including deprecated always_on_top) loads safely with new defaults
+        let legacy = r#"{"enabled":true,"ceiling_db":-22.0,"buffer_ms":15,"always_on_top":true}"#;
         let parsed: LimiterSettings = serde_json::from_str::<LimiterSettings>(legacy).unwrap().clamped();
+        assert_eq!(parsed.recovery_ms, 50.0);
         assert_eq!(parsed.window_width, DEFAULT_WIN_WIDTH);
         assert_eq!(parsed.window_height, DEFAULT_WIN_HEIGHT);
+
+        // Slightly below min width due to DPI rounding clamps to MIN_WIN_WIDTH (never resets to default!)
+        let mut narrow = LimiterSettings::default();
+        narrow.window_width = MIN_WIN_WIDTH - 2.0;
+        narrow.window_height = MIN_WIN_HEIGHT - 1.0;
+        let clamped_narrow = narrow.clamped();
+        assert_eq!(clamped_narrow.window_width, MIN_WIN_WIDTH);
+        assert_eq!(clamped_narrow.window_height, MIN_WIN_HEIGHT);
 
         // Custom resized window round-trips cleanly and clamps out-of-range values
         let mut s = LimiterSettings::default();
