@@ -1,11 +1,11 @@
-//! Portable JSON configuration persistence for Tactical Headset v0.21.
+//! Portable JSON configuration persistence for Tactical Headset v0.2.4.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "v0.21";
-pub const APP_TITLE: &str = "Tactical Headset v0.21";
+pub const APP_VERSION: &str = "v0.2.4";
+pub const APP_TITLE: &str = "Tactical Headset v0.2.4";
 
 pub const DEFAULT_WIN_WIDTH: f32 = 780.0;
 pub const DEFAULT_WIN_HEIGHT: f32 = 490.0;

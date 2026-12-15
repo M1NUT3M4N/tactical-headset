@@ -1,10 +1,10 @@
-# Tactical Headset (v0.21)
+# Tactical Headset (v0.2.4)
 
 **Active Hearing Defender for Windows (Zero-GPU Lock-Free Pure Rust Native)**
 
 실시간 **5ms 선행예측(Lookahead) 마스터링 브릭월 리미터**, **피크 엔벨로프 작은 소리 증폭(Upward Compression)**, **내장형 고주파 이명(삐 소리) 자동 억제**, **개인용 프리셋 관리**, **수동 오디오 버퍼 스캔 및 출력 장치 직접 선택**을 GPU 3D 드라이버 없이 초저부하 순수 Rust 네이티브로 구현한 Windows용 데시벨 보호 유틸리티입니다.
 
-![Tactical Headset v0.21 UI 기능 안내](docs/guide_ui_annotated.png)
+![Tactical Headset v0.2.4 UI 기능 안내](docs/guide_ui_annotated.png)
 
 ---
 
@@ -27,7 +27,7 @@
 1. **Windows 기본 출력 장치 유지 (중요)**
    - `Windows 설정 > 시스템 > 소리 > 출력`의 기본 장치는 **원래 사용하던 헤드셋/스피커 그대로 유지**합니다.
    - **절대 시스템 기본 출력 장치를 `CABLE Input`으로 바꾸지 마세요.** (VB-CABLE 설치 직후 Windows가 자동으로 기본 장치를 `CABLE Input`으로 바꿔놓는 경우가 있으니 꼭 확인해 원래 헤드셋으로 돌려두세요.)
-2. **`Tactical_Headset_v0.21.exe` 실행**
+2. **`Tactical_Headset_v0.2.4.exe` 실행**
    - 별도 설치 없이 바로 실행됩니다. 우측 상단 드롭다운이 `자동 (내 헤드셋 이름)`으로 잡혔는지 확인합니다.
    - 만약 광출력(`Digital Output`)이나 모니터 스피커로 잡혀 있다면 드롭다운을 눌러 실제 사용 중인 헤드셋/스피커를 직접 선택하세요.
 3. **대상 앱(게임 등)만 `CABLE Input`으로 연결**
@@ -88,7 +88,7 @@
 cargo test
 .\build_exe.bat
 ```
-빌드가 완료되면 `dist\Tactical_Headset_v0.21.exe`가 생성됩니다.
+빌드가 완료되면 `dist\Tactical_Headset_v0.2.4.exe`가 생성됩니다.
 
 ### 크레딧
 - UI 폰트: [Pretendard](https://github.com/orioncactus/pretendard) (SIL Open Font License 1.1)

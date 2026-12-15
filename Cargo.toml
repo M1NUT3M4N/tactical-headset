@@ -1,6 +1,6 @@
 [package]
 name = "tactical_headset"
-version = "0.21.0"
+version = "0.2.4"
 edition = "2021"
 description = "Tactical Headset - Zero-GPU native Windows real-time 5ms brickwall decibel limiter, upward compressor, and tinnitus suppressor"
 

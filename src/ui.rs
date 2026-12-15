@@ -1,4 +1,4 @@
-//! Flat architectural dark UI for Tactical Headset v0.21 (Zero-GPU Lock-Free Pure Rust).
+//! Flat architectural dark UI for Tactical Headset v0.2.4 (Zero-GPU Lock-Free Pure Rust).
 //!
 //! Design rules preserved 100%:
 //! - Embedded Pretendard typography (zero external font files)
