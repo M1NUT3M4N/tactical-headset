@@ -57,6 +57,7 @@ fn acquire_single_instance_mutex() -> Result<Option<InstanceGuard>, ()> {
 struct WindowHost {
     preview_out: Option<PathBuf>,
     preview_size: Option<(f64, f64)>,
+    preview_graph_off: bool,
     window: Option<Rc<Window>>,
     _sb_ctx: Option<softbuffer::Context<Rc<Window>>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -66,15 +67,21 @@ struct WindowHost {
     app: Option<TacticalHeadsetApp>,
     needs_redraw: bool,
     next_frame_at: Instant,
+    egui_repaint_at: Option<Instant>,
     created_at: Instant,
     preview_frames: u32,
 }
 
 impl WindowHost {
-    fn new(preview_out: Option<PathBuf>, preview_size: Option<(f64, f64)>) -> Self {
+    fn new(
+        preview_out: Option<PathBuf>,
+        preview_size: Option<(f64, f64)>,
+        preview_graph_off: bool,
+    ) -> Self {
         Self {
             preview_out,
             preview_size,
+            preview_graph_off,
             window: None,
             _sb_ctx: None,
             surface: None,
@@ -84,6 +91,7 @@ impl WindowHost {
             app: None,
             needs_redraw: true,
             next_frame_at: Instant::now(),
+            egui_repaint_at: None,
             created_at: Instant::now(),
             preview_frames: 0,
         }
@@ -125,6 +133,20 @@ impl WindowHost {
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             app.render(ctx);
         });
+
+        let egui_delay = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|vo| vo.repaint_delay)
+            .filter(|d| *d < Duration::from_secs(3600));
+        self.egui_repaint_at = match egui_delay {
+            Some(d) if d.is_zero() => {
+                self.needs_redraw = true;
+                None
+            }
+            Some(d) => Some(Instant::now() + d),
+            None => None,
+        };
 
         ew.handle_platform_output(window, full_output.platform_output);
         self.renderer.update_textures(&full_output.textures_delta);
@@ -201,7 +223,11 @@ impl ApplicationHandler for WindowHost {
             None,
         );
 
-        let app = TacticalHeadsetApp::new(&self.egui_ctx, self.preview_out.is_some());
+        let app = TacticalHeadsetApp::new(
+            &self.egui_ctx,
+            self.preview_out.is_some(),
+            self.preview_graph_off,
+        );
 
         window.request_redraw();
         self.window = Some(window);
@@ -283,17 +309,17 @@ impl ApplicationHandler for WindowHost {
             return;
         }
 
-        let delay = self
-            .app
-            .as_ref()
-            .and_then(|a| a.next_repaint_delay(minimized));
-
-        if self.needs_redraw && !minimized {
-            if let Some(ref w) = self.window {
-                w.request_redraw();
-            }
+        if minimized {
+            self.egui_repaint_at = None;
+            let delay = self
+                .app
+                .as_ref()
+                .and_then(|a| a.next_repaint_delay(true));
             if let Some(d) = delay {
-                self.next_frame_at = Instant::now() + d;
+                let now = Instant::now();
+                if now >= self.next_frame_at {
+                    self.next_frame_at = now + d;
+                }
                 event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
             } else {
                 event_loop.set_control_flow(ControlFlow::Wait);
@@ -301,19 +327,54 @@ impl ApplicationHandler for WindowHost {
             return;
         }
 
-        match delay {
-            Some(d) => {
-                let now = Instant::now();
-                if now >= self.next_frame_at {
-                    self.next_frame_at = now + d;
-                    if let Some(ref w) = self.window {
-                        if !minimized {
-                            w.request_redraw();
-                        }
-                    }
-                }
-                event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
+        let now = Instant::now();
+        if let Some(t) = self.egui_repaint_at {
+            if now >= t {
+                self.egui_repaint_at = None;
+                self.needs_redraw = true;
             }
+        }
+
+        let delay = self
+            .app
+            .as_ref()
+            .and_then(|a| a.next_repaint_delay(false));
+
+        if self.needs_redraw {
+            if let Some(ref w) = self.window {
+                w.request_redraw();
+            }
+            let mut wake_at = self.egui_repaint_at;
+            if let Some(d) = delay {
+                self.next_frame_at = now + d;
+                wake_at = Some(match wake_at {
+                    Some(t) => t.min(self.next_frame_at),
+                    None => self.next_frame_at,
+                });
+            }
+            match wake_at {
+                Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
+                None => event_loop.set_control_flow(ControlFlow::Wait),
+            }
+            return;
+        }
+
+        let mut wake_at = self.egui_repaint_at;
+        if let Some(d) = delay {
+            if now >= self.next_frame_at {
+                self.next_frame_at = now + d;
+                if let Some(ref w) = self.window {
+                    w.request_redraw();
+                }
+            }
+            wake_at = Some(match wake_at {
+                Some(t) => t.min(self.next_frame_at),
+                None => self.next_frame_at,
+            });
+        }
+
+        match wake_at {
+            Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
             None => {
                 // TRUE ZERO REPAINT: thread sleeps in OS WaitMessage until user interacts!
                 event_loop.set_control_flow(ControlFlow::Wait);
@@ -332,10 +393,11 @@ fn main() {
         .windows(3)
         .find(|w| w[0] == "--preview-size")
         .and_then(|w| Some((w[1].parse::<f64>().ok()?, w[2].parse::<f64>().ok()?)));
+    let preview_graph_off = args.iter().any(|a| a == "--preview-graph-off");
 
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(
-            w!("Utility.TacticalHeadset.020").as_ptr(),
+            w!("Utility.TacticalHeadset.021").as_ptr(),
         ));
     }
 
@@ -361,6 +423,6 @@ fn main() {
     };
 
     let event_loop = EventLoop::new().expect("create event loop");
-    let mut host = WindowHost::new(preview_out, preview_size);
+    let mut host = WindowHost::new(preview_out, preview_size, preview_graph_off);
     let _ = event_loop.run_app(&mut host);
 }

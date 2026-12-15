@@ -1,16 +1,49 @@
-//! Portable JSON configuration persistence for Tactical Headset v0.17.
+//! Portable JSON configuration persistence for Tactical Headset v0.21.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "v0.20";
-pub const APP_TITLE: &str = "Tactical Headset v0.20";
+pub const APP_VERSION: &str = "v0.21";
+pub const APP_TITLE: &str = "Tactical Headset v0.21";
 
 pub const DEFAULT_WIN_WIDTH: f32 = 780.0;
 pub const DEFAULT_WIN_HEIGHT: f32 = 490.0;
 pub const MIN_WIN_WIDTH: f32 = 580.0;
 pub const MIN_WIN_HEIGHT: f32 = 415.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SoundPreset {
+    pub name: String,
+    pub ceiling_db: f32,
+    pub floor_db: f32,
+    pub recovery_ms: f32,
+    pub ratio: f32,
+}
+
+impl Default for SoundPreset {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            ceiling_db: -18.0,
+            floor_db: -60.0,
+            recovery_ms: 50.0,
+            ratio: 100.0,
+        }
+    }
+}
+
+impl SoundPreset {
+    pub fn clamped(mut self) -> Self {
+        self.name = self.name.trim().to_string();
+        self.ceiling_db = self.ceiling_db.clamp(-50.0, 0.0);
+        self.floor_db = self.floor_db.clamp(-60.0, (self.ceiling_db - 2.0).max(-60.0));
+        self.recovery_ms = self.recovery_ms.clamp(50.0, 1000.0);
+        self.ratio = self.ratio.clamp(2.0, 100.0);
+        self
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -25,6 +58,8 @@ pub struct LimiterSettings {
     pub graph_enabled: bool,
     pub window_width: f32,
     pub window_height: f32,
+    pub presets: Vec<SoundPreset>,
+    pub active_preset: String,
 }
 
 /// Zero-allocation, `Copy`-only subset of settings read on the real-time WASAPI audio thread.
@@ -72,6 +107,8 @@ impl Default for LimiterSettings {
             graph_enabled: true,
             window_width: DEFAULT_WIN_WIDTH,
             window_height: DEFAULT_WIN_HEIGHT,
+            presets: Vec::new(),
+            active_preset: String::new(),
         }
     }
 }
@@ -95,7 +132,84 @@ impl LimiterSettings {
         } else {
             self.window_height = self.window_height.clamp(MIN_WIN_HEIGHT, 2160.0);
         }
+
+        let mut clean_presets = Vec::with_capacity(self.presets.len());
+        let mut seen = std::collections::HashSet::new();
+        for p in self.presets.drain(..) {
+            let cp = p.clamped();
+            if cp.name.is_empty() {
+                continue;
+            }
+            let key = cp.name.to_lowercase();
+            if seen.insert(key) {
+                clean_presets.push(cp);
+            }
+        }
+        self.presets = clean_presets;
+        self.active_preset = self.active_preset.trim().to_string();
+        if !self.active_preset.is_empty()
+            && !self
+                .presets
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(&self.active_preset))
+        {
+            self.active_preset.clear();
+        }
         self
+    }
+
+    pub fn save_preset_from_current(&mut self, raw_name: &str) -> bool {
+        let name = raw_name.trim().to_string();
+        if name.is_empty() {
+            return false;
+        }
+        let entry = SoundPreset {
+            name: name.clone(),
+            ceiling_db: self.ceiling_db,
+            floor_db: self.floor_db,
+            recovery_ms: self.recovery_ms,
+            ratio: self.ratio,
+        }
+        .clamped();
+        if let Some(existing) = self
+            .presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&name))
+        {
+            *existing = entry;
+        } else {
+            self.presets.push(entry);
+        }
+        self.active_preset = name;
+        true
+    }
+
+    pub fn apply_preset_by_name(&mut self, name: &str) -> bool {
+        let Some(p) = self
+            .presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            return false;
+        };
+        self.ceiling_db = p.ceiling_db;
+        self.floor_db = p.floor_db;
+        self.recovery_ms = p.recovery_ms;
+        self.ratio = p.ratio;
+        self.active_preset = p.name;
+        true
+    }
+
+    pub fn delete_active_preset(&mut self) -> bool {
+        if self.active_preset.is_empty() {
+            return false;
+        }
+        let target = self.active_preset.clone();
+        let before = self.presets.len();
+        self.presets.retain(|p| !p.name.eq_ignore_ascii_case(&target));
+        self.active_preset.clear();
+        self.presets.len() != before
     }
 
     pub fn dsp_params(&self) -> DspParams {
@@ -164,5 +278,48 @@ mod tests {
         let fixed = bad.clamped();
         assert_eq!(fixed.window_width, DEFAULT_WIN_WIDTH);
         assert_eq!(fixed.window_height, DEFAULT_WIN_HEIGHT);
+    }
+
+    #[test]
+    fn test_personal_presets_json_roundtrip_and_crud() {
+        let mut s = LimiterSettings::default();
+        s.ceiling_db = -22.0;
+        s.floor_db = -36.0;
+        s.recovery_ms = 80.0;
+        s.ratio = 100.0;
+        assert!(s.save_preset_from_current("배그"));
+
+        s.ceiling_db = -14.0;
+        s.floor_db = -60.0;
+        s.recovery_ms = 120.0;
+        s.ratio = 12.0;
+        assert!(s.save_preset_from_current("영화"));
+        assert_eq!(s.presets.len(), 2);
+        assert_eq!(s.active_preset, "영화");
+
+        // Round-trip through JSON
+        let json = serde_json::to_string_pretty(&s.clamped()).unwrap();
+        let mut loaded: LimiterSettings = serde_json::from_str::<LimiterSettings>(&json).unwrap().clamped();
+        assert_eq!(loaded.presets.len(), 2);
+        assert_eq!(loaded.active_preset, "영화");
+
+        // Apply saved preset restores exact 4 tuning values
+        assert!(loaded.apply_preset_by_name("배그"));
+        assert_eq!(loaded.ceiling_db, -22.0);
+        assert_eq!(loaded.floor_db, -36.0);
+        assert_eq!(loaded.recovery_ms, 80.0);
+        assert_eq!(loaded.ratio, 100.0);
+
+        // Overwrite existing preset keeps count unchanged
+        loaded.ceiling_db = -24.5;
+        assert!(loaded.save_preset_from_current("배그"));
+        assert_eq!(loaded.presets.len(), 2);
+        assert_eq!(loaded.presets[0].ceiling_db, -24.5);
+
+        // Delete active preset removes it and clears active_preset
+        assert!(loaded.delete_active_preset());
+        assert_eq!(loaded.presets.len(), 1);
+        assert!(loaded.active_preset.is_empty());
+        assert_eq!(loaded.presets[0].name, "영화");
     }
 }

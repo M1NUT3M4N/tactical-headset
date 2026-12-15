@@ -184,6 +184,8 @@ struct SharedState {
     stop_all: AtomicBool,
     stream_stop: AtomicBool,
     reopen_requested: AtomicBool,
+    device_list_requested: AtomicBool,
+    cached_output_devices: Mutex<Vec<String>>,
     wakeup: (Mutex<bool>, Condvar),
     active_sr: AtomicU32,
     active_buffer_ms: AtomicU32,
@@ -234,6 +236,8 @@ impl LimiterEngine {
             stop_all: AtomicBool::new(false),
             stream_stop: AtomicBool::new(false),
             reopen_requested: AtomicBool::new(false),
+            device_list_requested: AtomicBool::new(true),
+            cached_output_devices: Mutex::new(Vec::new()),
             wakeup: (Mutex::new(false), Condvar::new()),
             active_sr: AtomicU32::new(48000),
             active_buffer_ms: AtomicU32::new(cfg.buffer_ms as u32),
@@ -366,12 +370,19 @@ impl LimiterEngine {
             .unwrap_or_default()
     }
 
-    pub fn list_output_devices(&self) -> Vec<String> {
-        // Query on a tiny helper or COM-initialized UI thread cleanly
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        list_non_vbcable_playback_names()
+    pub fn request_output_devices_refresh(&self) {
+        self.shared
+            .device_list_requested
+            .store(true, Ordering::Release);
+        self.shared.notify_manager();
+    }
+
+    pub fn cached_output_devices(&self) -> Vec<String> {
+        self.shared
+            .cached_output_devices
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -858,6 +869,11 @@ fn run_manager(shared: Arc<SharedState>) {
         &mut device_name,
     );
 
+    if let Ok(mut devs) = shared.cached_output_devices.lock() {
+        *devs = list_non_vbcable_playback_names();
+    }
+    shared.device_list_requested.store(false, Ordering::Release);
+
     let mut last_vol_poll = Instant::now();
 
     while !shared.stop_all.load(Ordering::Relaxed) {
@@ -870,6 +886,15 @@ fn run_manager(shared: Arc<SharedState>) {
                 &mut error_reason,
                 &mut device_name,
             );
+            if let Ok(mut devs) = shared.cached_output_devices.lock() {
+                *devs = list_non_vbcable_playback_names();
+            }
+            shared.device_list_requested.store(false, Ordering::Release);
+        } else if shared.device_list_requested.swap(false, Ordering::AcqRel) {
+            let fresh = list_non_vbcable_playback_names();
+            if let Ok(mut devs) = shared.cached_output_devices.lock() {
+                *devs = fresh;
+            }
         }
 
         // Low-frequency safe headset volume polling (3s, zero COM callback crash risk)
