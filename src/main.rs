@@ -402,7 +402,7 @@ fn main() {
 
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(
-            w!("Utility.TacticalHeadset.025").as_ptr(),
+            w!("Utility.TacticalHeadset.026").as_ptr(),
         ));
     }
 

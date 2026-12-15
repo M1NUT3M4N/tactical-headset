@@ -1,4 +1,4 @@
-//! Flat architectural dark UI for Tactical Headset v0.2.5 (Zero-GPU Lock-Free Pure Rust).
+//! Flat architectural dark UI for Tactical Headset v0.2.6 (Zero-GPU Lock-Free Pure Rust).
 //!
 //! Design rules preserved 100%:
 //! - Embedded Pretendard typography (zero external font files)
@@ -1013,29 +1013,52 @@ impl TacticalHeadsetApp {
                 open_shell_target("ms-settings:apps-volume");
             }
 
-            let guide_text = concat!(
-                "수동 연결 안내\n",
-                "1. 볼륨믹서 아이콘을 눌러 Windows 볼륨믹서를 여세요.\n",
-                "2. 소리를 제한할 앱의 출력 장치를 CABLE Input(VB-Audio Virtual Cable)으로 지정하세요.\n",
-                "3. 입력 장치(마이크)는 기본값을 유지하고, 종료 시 출력 장치를 기본값으로 되돌려주세요.\n\n",
-                "문제 해결\n",
-                "소리가 두 번 들리면 mmsys.cpl > 녹음 > CABLE Output > 수신 대기에서 '이 장치로 듣기'를 해제하세요.\n",
-                "소리가 안 들리면 우측 상단에서 실제 헤드셋을 직접 선택하고, Windows 마이크 액세스 허용을 켜세요."
-            );
+            // Pure hover-only info icon (no button box/highlight on hover) with airy line spacing in tooltip
             let (help_rect, help_resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::hover());
-            let (help_bg, help_border) = if help_resp.hovered() {
-                (Color32::from_rgb(0x1c, 0x22, 0x1d), Color32::from_rgb(0x36, 0x40, 0x37))
-            } else {
-                (Color32::TRANSPARENT, Color32::TRANSPARENT)
-            };
-            ui.painter().rect(
-                help_rect,
-                Rounding::same(2.0),
-                help_bg,
-                Stroke::new(1.0_f32, help_border),
-            );
             paint_help_icon(ui.painter(), help_rect.shrink(6.0), Color32::from_rgb(0x95, 0xa0, 0x92));
-            help_resp.on_hover_text(guide_text);
+            help_resp.on_hover_ui(|ui| {
+                ui.set_max_width(430.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("수동 연결 안내")
+                        .font(FontId::new(12.0, FontFamily::Name("semibold".into())))
+                        .color(ACCENT_AMBER),
+                );
+                ui.label(
+                    RichText::new("1. 볼륨믹서 아이콘을 눌러 Windows 볼륨믹서를 여세요.")
+                        .size(11.5)
+                        .color(TEXT_BODY),
+                );
+                ui.label(
+                    RichText::new("2. 소리를 제한할 앱의 출력 장치를 CABLE Input(VB-Audio Virtual Cable)으로 지정하세요.")
+                        .size(11.5)
+                        .color(TEXT_BODY),
+                );
+                ui.label(
+                    RichText::new("3. 입력 장치(마이크)는 기본값을 유지하고, 종료 시 출력 장치를 기본값으로 되돌려주세요.")
+                        .size(11.5)
+                        .color(TEXT_BODY),
+                );
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("문제 해결")
+                        .font(FontId::new(12.0, FontFamily::Name("semibold".into())))
+                        .color(ACCENT_AMBER),
+                );
+                ui.label(
+                    RichText::new("소리가 두 번 들리면 mmsys.cpl > 녹음 > CABLE Output > 수신 대기에서 '이 장치로 듣기'를 해제하세요.")
+                        .size(11.5)
+                        .color(TEXT_BODY),
+                );
+                ui.label(
+                    RichText::new("소리가 안 들리면 우측 상단에서 실제 헤드셋을 직접 선택하고, Windows 마이크 액세스 허용을 켜세요.")
+                        .size(11.5)
+                        .color(TEXT_BODY),
+                );
+                ui.add_space(2.0);
+            });
 
             // Personal named preset bar on the right side (stored in tactical_headset_settings.json)
             let avail_right = ui.available_width();
@@ -1188,18 +1211,21 @@ impl TacticalHeadsetApp {
     }
 
     fn draw_preset_save_popup(&mut self, ctx: &egui::Context) {
-        let mut keep_open = self.show_preset_save_popup;
         let mut confirm_save = false;
         let mut cancel = false;
 
-        egui::Window::new("프리셋 저장")
+        let popup_frame = egui::Frame::window(&ctx.style())
+            .inner_margin(egui::Margin::same(12.0));
+
+        egui::Window::new("preset_save_modal")
+            .title_bar(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
             .auto_sized()
-            .open(&mut keep_open)
+            .frame(popup_frame)
             .show(ctx, |ui| {
-                let popup_w = 272.0;
+                let popup_w = 276.0;
                 ui.set_width(popup_w);
 
                 let summary = format_preset_summary(
@@ -1209,7 +1235,7 @@ impl TacticalHeadsetApp {
                     self.settings.ratio,
                 );
                 ui.label(RichText::new(summary).size(11.0).color(TEXT_MUTED));
-                ui.add_space(4.0);
+                ui.add_space(6.0);
 
                 let te = ui.add(
                     egui::TextEdit::singleline(&mut self.preset_name_input)
@@ -1232,7 +1258,7 @@ impl TacticalHeadsetApp {
                         .any(|p| p.name.eq_ignore_ascii_case(trimmed));
 
                 if will_overwrite {
-                    ui.add_space(2.0);
+                    ui.add_space(3.0);
                     ui.label(
                         RichText::new("같은 이름의 기존 프리셋에 덮어씁니다.")
                             .size(10.5)
@@ -1247,14 +1273,14 @@ impl TacticalHeadsetApp {
                     cancel = true;
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("취소").size(11.5))
-                                    .min_size(Vec2::new(54.0, 24.0))
+                                    .min_size(Vec2::new(54.0, 25.0))
                                     .rounding(Rounding::same(2.0)),
                             )
                             .clicked()
@@ -1265,13 +1291,13 @@ impl TacticalHeadsetApp {
                             .add_enabled(
                                 valid,
                                 egui::Button::new(
-                                    RichText::new("저장")
+                                    RichText::new("프리셋 저장")
                                         .size(11.5)
                                         .color(Color32::from_rgb(0xf0, 0xdf, 0xb8)),
                                 )
                                 .fill(Color32::from_rgb(0x2d, 0x24, 0x17))
                                 .stroke(Stroke::new(1.0_f32, ACCENT_AMBER_DIM))
-                                .min_size(Vec2::new(54.0, 24.0))
+                                .min_size(Vec2::new(82.0, 25.0))
                                 .rounding(Rounding::same(2.0)),
                             )
                             .clicked()
@@ -1288,7 +1314,7 @@ impl TacticalHeadsetApp {
                 self.mark_dirty();
             }
             self.show_preset_save_popup = false;
-        } else if cancel || !keep_open {
+        } else if cancel {
             self.show_preset_save_popup = false;
         }
     }
