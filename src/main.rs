@@ -58,6 +58,7 @@ struct WindowHost {
     preview_out: Option<PathBuf>,
     preview_size: Option<(f64, f64)>,
     preview_graph_off: bool,
+    preview_preset_popup: bool,
     window: Option<Rc<Window>>,
     _sb_ctx: Option<softbuffer::Context<Rc<Window>>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -77,11 +78,13 @@ impl WindowHost {
         preview_out: Option<PathBuf>,
         preview_size: Option<(f64, f64)>,
         preview_graph_off: bool,
+        preview_preset_popup: bool,
     ) -> Self {
         Self {
             preview_out,
             preview_size,
             preview_graph_off,
+            preview_preset_popup,
             window: None,
             _sb_ctx: None,
             surface: None,
@@ -99,7 +102,7 @@ impl WindowHost {
 
     fn capture_current_window_size(&mut self) {
         if let (Some(window), Some(app)) = (self.window.as_ref(), self.app.as_mut()) {
-            if !window.is_minimized().unwrap_or(false) {
+            if !window.is_minimized().unwrap_or(false) && !window.is_maximized() {
                 let phys = window.inner_size();
                 if phys.width > 0 && phys.height > 0 {
                     let scale = window.scale_factor().max(0.5);
@@ -227,6 +230,7 @@ impl ApplicationHandler for WindowHost {
             &self.egui_ctx,
             self.preview_out.is_some(),
             self.preview_graph_off,
+            self.preview_preset_popup,
         );
 
         window.request_redraw();
@@ -262,7 +266,7 @@ impl ApplicationHandler for WindowHost {
                     && phys_size.height > 0
                 {
                     if let (Some(window), Some(app)) = (self.window.as_ref(), self.app.as_mut()) {
-                        if !window.is_minimized().unwrap_or(false) {
+                        if !window.is_minimized().unwrap_or(false) && !window.is_maximized() {
                             let scale = window.scale_factor().max(0.5);
                             let lw = (phys_size.width as f64 / scale).round() as f32;
                             let lh = (phys_size.height as f64 / scale).round() as f32;
@@ -394,10 +398,11 @@ fn main() {
         .find(|w| w[0] == "--preview-size")
         .and_then(|w| Some((w[1].parse::<f64>().ok()?, w[2].parse::<f64>().ok()?)));
     let preview_graph_off = args.iter().any(|a| a == "--preview-graph-off");
+    let preview_preset_popup = args.iter().any(|a| a == "--preview-preset-popup");
 
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(
-            w!("Utility.TacticalHeadset.024").as_ptr(),
+            w!("Utility.TacticalHeadset.025").as_ptr(),
         ));
     }
 
@@ -423,6 +428,11 @@ fn main() {
     };
 
     let event_loop = EventLoop::new().expect("create event loop");
-    let mut host = WindowHost::new(preview_out, preview_size, preview_graph_off);
+    let mut host = WindowHost::new(
+        preview_out,
+        preview_size,
+        preview_graph_off,
+        preview_preset_popup,
+    );
     let _ = event_loop.run_app(&mut host);
 }

@@ -1,4 +1,4 @@
-//! Flat architectural dark UI for Tactical Headset v0.2.4 (Zero-GPU Lock-Free Pure Rust).
+//! Flat architectural dark UI for Tactical Headset v0.2.5 (Zero-GPU Lock-Free Pure Rust).
 //!
 //! Design rules preserved 100%:
 //! - Embedded Pretendard typography (zero external font files)
@@ -167,7 +167,6 @@ pub struct TacticalHeadsetApp {
     last_telemetry_at: Instant,
     telemetry: TelemetrySnapshot,
     dirty_since: Option<Instant>,
-    show_help_popup: bool,
     show_preset_save_popup: bool,
     preset_name_input: String,
     preset_input_needs_focus: bool,
@@ -177,7 +176,12 @@ pub struct TacticalHeadsetApp {
 }
 
 impl TacticalHeadsetApp {
-    pub fn new(ctx: &egui::Context, preview_mode: bool, preview_graph_off: bool) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        preview_mode: bool,
+        preview_graph_off: bool,
+        preview_preset_popup: bool,
+    ) -> Self {
         configure_fonts_and_style(ctx);
 
         let (rgba, w, h) = decode_embedded_icon_rgba();
@@ -271,6 +275,11 @@ impl TacticalHeadsetApp {
         }
 
         let applied_buffer_ms = settings.buffer_ms;
+        let init_preset_input = if preview_mode && preview_preset_popup {
+            settings.active_preset.clone()
+        } else {
+            String::new()
+        };
 
         Self {
             cfg_path,
@@ -294,9 +303,8 @@ impl TacticalHeadsetApp {
             last_telemetry_at: Instant::now() - Duration::from_secs(1),
             telemetry,
             dirty_since: None,
-            show_help_popup: false,
-            show_preset_save_popup: false,
-            preset_name_input: String::new(),
+            show_preset_save_popup: preview_mode && preview_preset_popup,
+            preset_name_input: init_preset_input,
             preset_input_needs_focus: false,
             preview_mode,
         }
@@ -1010,23 +1018,24 @@ impl TacticalHeadsetApp {
                 "1. 볼륨믹서 아이콘을 눌러 Windows 볼륨믹서를 여세요.\n",
                 "2. 소리를 제한할 앱의 출력 장치를 CABLE Input(VB-Audio Virtual Cable)으로 지정하세요.\n",
                 "3. 입력 장치(마이크)는 기본값을 유지하고, 종료 시 출력 장치를 기본값으로 되돌려주세요.\n\n",
-                "소리가 안 들릴 때 확인\n",
-                "우측 상단 헤드셋 목록에서 실제 스피커/헤드셋을 직접 선택해 보세요.\n",
-                "그래프가 바닥(-60 dB)에서 안 움직이면 Windows 설정 > 개인 정보 > 마이크에서 데스크톱 앱 액세스 허용을 켜주세요."
+                "문제 해결\n",
+                "소리가 두 번 들리면 mmsys.cpl > 녹음 > CABLE Output > 수신 대기에서 '이 장치로 듣기'를 해제하세요.\n",
+                "소리가 안 들리면 우측 상단에서 실제 헤드셋을 직접 선택하고, Windows 마이크 액세스 허용을 켜세요."
             );
-            let help_resp = draw_icon_button(
-                ui,
-                Vec2::new(26.0, 26.0),
-                Color32::TRANSPARENT,
-                Color32::TRANSPARENT,
-                |p, r| {
-                    paint_help_icon(p, r, Color32::from_rgb(0x95, 0xa0, 0x92));
-                },
-            )
-            .on_hover_text(guide_text);
-            if help_resp.clicked() {
-                self.show_help_popup = !self.show_help_popup;
-            }
+            let (help_rect, help_resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::hover());
+            let (help_bg, help_border) = if help_resp.hovered() {
+                (Color32::from_rgb(0x1c, 0x22, 0x1d), Color32::from_rgb(0x36, 0x40, 0x37))
+            } else {
+                (Color32::TRANSPARENT, Color32::TRANSPARENT)
+            };
+            ui.painter().rect(
+                help_rect,
+                Rounding::same(2.0),
+                help_bg,
+                Stroke::new(1.0_f32, help_border),
+            );
+            paint_help_icon(ui.painter(), help_rect.shrink(6.0), Color32::from_rgb(0x95, 0xa0, 0x92));
+            help_resp.on_hover_text(guide_text);
 
             // Personal named preset bar on the right side (stored in tactical_headset_settings.json)
             let avail_right = ui.available_width();
@@ -1176,21 +1185,6 @@ impl TacticalHeadsetApp {
         if self.show_preset_save_popup {
             self.draw_preset_save_popup(ui.ctx());
         }
-
-        if self.show_help_popup {
-            egui::Window::new("수동 연결 및 문제 해결")
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut self.show_help_popup)
-                .show(ui.ctx(), |ui| {
-                    ui.set_max_width(420.0);
-                    ui.label("1. 볼륨믹서 아이콘을 눌러 Windows 볼륨믹서를 여세요.");
-                    ui.label("2. 대상 앱의 출력 장치를 CABLE Input(VB-Audio Virtual Cable)으로 지정하세요.");
-                    ui.label("3. 소리가 두 번 들리면 mmsys.cpl > 녹음 > CABLE Output > 수신 대기에서 '이 장치로 듣기'를 해제하세요.");
-                    ui.label("4. 소리가 안 들리면 우측 상단에서 실제 스피커/헤드셋을 직접 선택하고, Windows 마이크 액세스 허용을 켜세요.");
-                });
-        }
     }
 
     fn draw_preset_save_popup(&mut self, ctx: &egui::Context) {
@@ -1202,9 +1196,12 @@ impl TacticalHeadsetApp {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
+            .auto_sized()
             .open(&mut keep_open)
             .show(ctx, |ui| {
-                ui.set_min_width(270.0);
+                let popup_w = 272.0;
+                ui.set_width(popup_w);
+
                 let summary = format_preset_summary(
                     self.settings.ceiling_db,
                     self.settings.floor_db,
@@ -1217,7 +1214,7 @@ impl TacticalHeadsetApp {
                 let te = ui.add(
                     egui::TextEdit::singleline(&mut self.preset_name_input)
                         .hint_text("이름 입력 (예: 배그, 발로란트)")
-                        .desired_width(256.0)
+                        .desired_width(popup_w - 8.0)
                         .char_limit(24),
                 );
                 if self.preset_input_needs_focus {
@@ -1235,6 +1232,7 @@ impl TacticalHeadsetApp {
                         .any(|p| p.name.eq_ignore_ascii_case(trimmed));
 
                 if will_overwrite {
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new("같은 이름의 기존 프리셋에 덮어씁니다.")
                             .size(10.5)
@@ -1242,7 +1240,7 @@ impl TacticalHeadsetApp {
                     );
                 }
 
-                if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid {
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid {
                     confirm_save = true;
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1250,34 +1248,37 @@ impl TacticalHeadsetApp {
                 }
 
                 ui.add_space(6.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("취소").size(11.5))
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("취소").size(11.5))
+                                    .min_size(Vec2::new(54.0, 24.0))
+                                    .rounding(Rounding::same(2.0)),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                valid,
+                                egui::Button::new(
+                                    RichText::new("저장")
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(0xf0, 0xdf, 0xb8)),
+                                )
+                                .fill(Color32::from_rgb(0x2d, 0x24, 0x17))
+                                .stroke(Stroke::new(1.0_f32, ACCENT_AMBER_DIM))
                                 .min_size(Vec2::new(54.0, 24.0))
                                 .rounding(Rounding::same(2.0)),
-                        )
-                        .clicked()
-                    {
-                        cancel = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            valid,
-                            egui::Button::new(
-                                RichText::new("저장")
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(0xf0, 0xdf, 0xb8)),
                             )
-                            .fill(Color32::from_rgb(0x2d, 0x24, 0x17))
-                            .stroke(Stroke::new(1.0_f32, ACCENT_AMBER_DIM))
-                            .min_size(Vec2::new(54.0, 24.0))
-                            .rounding(Rounding::same(2.0)),
-                        )
-                        .clicked()
-                    {
-                        confirm_save = true;
-                    }
+                            .clicked()
+                        {
+                            confirm_save = true;
+                        }
+                    });
                 });
             });
 
