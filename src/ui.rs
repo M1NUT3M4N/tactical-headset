@@ -1,4 +1,4 @@
-//! Flat architectural dark UI for Tactical Headset v0.2.6 (Zero-GPU Lock-Free Pure Rust).
+//! Flat architectural dark UI for Tactical Headset v0.2.7 (Zero-GPU Lock-Free Pure Rust).
 //!
 //! Design rules preserved 100%:
 //! - Embedded Pretendard typography (zero external font files)
@@ -12,13 +12,15 @@ use crate::config::{
 };
 use crate::dsp::{BOOST_OFF_DB, NOISE_GATE_LOW_DB};
 use crate::engine::{LimiterEngine, TelemetrySnapshot};
+use crate::sw_render::{OscilloscopePaintData, GRAPH_MAX_SAMPLES};
 use egui::{
-    Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Layout, Pos2, Rect,
-    Response, RichText, Rounding, Sense, Shadow, Shape, Stroke, TextureHandle, TextureOptions, Ui,
-    Vec2,
+    Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Layout, PaintCallback,
+    Pos2, Rect, Response, RichText, Rounding, Sense, Shadow, Shape, Stroke, TextureHandle,
+    TextureOptions, Ui, Vec2,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const BG_MAIN: Color32 = Color32::from_rgb(0x11, 0x14, 0x12);
@@ -361,8 +363,9 @@ impl TacticalHeadsetApp {
         self.poll_engine();
         self.flush_save_if_due(false);
 
+        // Framebuffer is already cleared to BG_MAIN in sw_render::paint; avoid redundant full-window fill.
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_MAIN).inner_margin(egui::Margin::symmetric(18.0, 14.0)))
+            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(18.0, 14.0)))
             .show(ctx, |ui| {
                 self.draw_header(ui);
                 ui.add_space(8.0);
@@ -783,16 +786,15 @@ impl TacticalHeadsetApp {
             self.hover_target = None;
         }
 
-        // 1. Horizontal dB grid lines + scale labels
+        // 1-4. Direct 1-pass L1-cache-sequential CPU oscilloscope (grid, tints, waveforms, dashed lines)
+        // Eliminates 222+ feathered polygon tessellations and 300+ dashed line-segment shapes per frame.
         let grid_col = Color32::from_rgb(0x1b, 0x21, 0x1c);
         let scale_col = Color32::from_rgb(0x6b, 0x76, 0x69);
         let scale_font = FontId::new(10.0, FontFamily::Monospace);
-        for db in [0, -10, -20, -30, -40, -50, -60] {
+        let mut grid_ys = [0.0f32; 7];
+        for (idx, db) in [0, -10, -20, -30, -40, -50, -60].into_iter().enumerate() {
             let y = db_to_y(db as f32);
-            painter.line_segment(
-                [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
-                Stroke::new(1.0_f32, grid_col),
-            );
+            grid_ys[idx] = y;
             painter.text(
                 Pos2::new(plot.left() - 7.0, y),
                 Align2::RIGHT_CENTER,
@@ -805,105 +807,9 @@ impl TacticalHeadsetApp {
         let lim_active = self.settings.enabled && (self.telemetry.dsp_ready || self.preview_mode);
         let ceil_y = db_to_y(self.settings.ceiling_db);
         let floor_y = db_to_y(self.settings.floor_db);
+        let gate_y = db_to_y(NOISE_GATE_LOW_DB);
         let boost_on = self.settings.floor_db > BOOST_OFF_DB + 0.1;
 
-        // 2. Subtle zone tints
-        if lim_active && ceil_y > plot.top() {
-            painter.rect_filled(
-                Rect::from_min_max(plot.min, Pos2::new(plot.right(), ceil_y)),
-                0.0,
-                Color32::from_rgba_unmultiplied(216, 178, 114, 14),
-            );
-        }
-        if lim_active && boost_on {
-            let gate_y = db_to_y(NOISE_GATE_LOW_DB);
-            if gate_y > floor_y {
-                painter.rect_filled(
-                    Rect::from_min_max(Pos2::new(plot.left(), floor_y), Pos2::new(plot.right(), gate_y)),
-                    0.0,
-                    Color32::from_rgba_unmultiplied(90, 184, 201, 12),
-                );
-            }
-        }
-
-        // 3. Waveforms (filled bands + crisp polylines)
-        if self.settings.graph_enabled && self.history.len() >= 2 {
-            let dx = plot.width() / (HISTORY_LEN - 1) as f32;
-            let mut pts_out = Vec::with_capacity(HISTORY_LEN);
-            let mut pts_cut = Vec::with_capacity(HISTORY_LEN);
-            let mut pts_boost = Vec::with_capacity(HISTORY_LEN);
-            let mut has_cut = false;
-            let mut has_boost = false;
-
-            for (i, &(in_db, out_db, _)) in self.history.iter().enumerate() {
-                let x = plot.left() + i as f32 * dx;
-                let y_in = db_to_y(in_db);
-                let y_out = db_to_y(out_db);
-                pts_out.push(Pos2::new(x, y_out));
-                if y_in < y_out - 0.5 {
-                    has_cut = true;
-                    pts_cut.push(Pos2::new(x, y_in));
-                    pts_boost.push(Pos2::new(x, y_out));
-                } else if y_in > y_out + 0.5 {
-                    has_boost = true;
-                    pts_cut.push(Pos2::new(x, y_out));
-                    pts_boost.push(Pos2::new(x, y_in));
-                } else {
-                    pts_cut.push(Pos2::new(x, y_out));
-                    pts_boost.push(Pos2::new(x, y_out));
-                }
-            }
-
-            // Output fill (quad strips — zero non-convex polygon artifacts in OpenGL!)
-            let out_fill = Color32::from_rgba_unmultiplied(126, 204, 110, 18);
-            let boost_fill = Color32::from_rgba_unmultiplied(90, 184, 201, 32);
-            let cut_fill = Color32::from_rgba_unmultiplied(226, 109, 90, 42);
-            for i in 0..pts_out.len() - 1 {
-                let a = pts_out[i];
-                let b = pts_out[i + 1];
-                painter.add(Shape::convex_polygon(
-                    vec![
-                        Pos2::new(a.x, plot.bottom()),
-                        a,
-                        b,
-                        Pos2::new(b.x, plot.bottom()),
-                    ],
-                    out_fill,
-                    Stroke::NONE,
-                ));
-                if has_boost && (pts_boost[i].y > a.y + 0.5 || pts_boost[i + 1].y > b.y + 0.5) {
-                    painter.add(Shape::convex_polygon(
-                        vec![a, b, pts_boost[i + 1], pts_boost[i]],
-                        boost_fill,
-                        Stroke::NONE,
-                    ));
-                }
-                if has_cut && (pts_cut[i].y < a.y - 0.5 || pts_cut[i + 1].y < b.y - 0.5) {
-                    painter.add(Shape::convex_polygon(
-                        vec![pts_cut[i], pts_cut[i + 1], b, a],
-                        cut_fill,
-                        Stroke::NONE,
-                    ));
-                }
-            }
-
-            if has_boost {
-                painter.add(Shape::line(
-                    pts_boost,
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(90, 184, 201, 140)),
-                ));
-            }
-            if has_cut {
-                painter.add(Shape::line(
-                    pts_cut,
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(226, 109, 90, 180)),
-                ));
-            }
-            let out_col = if lim_active { ACCENT_GREEN } else { Color32::from_rgb(0x66, 0x6e, 0x65) };
-            painter.add(Shape::line(pts_out, Stroke::new(1.6_f32, out_col)));
-        }
-
-        // 4. Draggable Ceiling & Boost dashed lines + 2px tag boxes
         let ceil_col = if lim_active { ACCENT_AMBER } else { Color32::from_rgb(0x67, 0x70, 0x66) };
         let ceil_thick = if self.hover_target == Some(DragTarget::Ceiling)
             || self.drag_target == Some(DragTarget::Ceiling)
@@ -912,8 +818,6 @@ impl TacticalHeadsetApp {
         } else {
             1.4
         };
-        paint_dashed_hline(&painter, plot.left(), plot.right(), ceil_y, ceil_col, ceil_thick);
-
         let floor_col = if lim_active && boost_on {
             ACCENT_CYAN
         } else {
@@ -926,7 +830,61 @@ impl TacticalHeadsetApp {
         } else {
             1.4
         };
-        paint_dashed_hline(&painter, plot.left(), plot.right(), floor_y, floor_col, floor_thick);
+        let out_col = if lim_active { ACCENT_GREEN } else { Color32::from_rgb(0x66, 0x6e, 0x65) };
+
+        let mut samples_out_y = [plot.bottom(); GRAPH_MAX_SAMPLES];
+        let mut samples_cut_y = [plot.bottom(); GRAPH_MAX_SAMPLES];
+        let mut samples_boost_y = [plot.bottom(); GRAPH_MAX_SAMPLES];
+        let mut sample_count = 0usize;
+        let mut has_cut = false;
+        let mut has_boost = false;
+
+        if self.settings.graph_enabled && self.history.len() >= 2 {
+            sample_count = self.history.len().min(GRAPH_MAX_SAMPLES);
+            for (i, &(in_db, out_db, _)) in self.history.iter().take(sample_count).enumerate() {
+                let y_in = db_to_y(in_db);
+                let y_out = db_to_y(out_db);
+                samples_out_y[i] = y_out;
+                if y_in < y_out - 0.5 {
+                    has_cut = true;
+                    samples_cut_y[i] = y_in;
+                    samples_boost_y[i] = y_out;
+                } else if y_in > y_out + 0.5 {
+                    has_boost = true;
+                    samples_cut_y[i] = y_out;
+                    samples_boost_y[i] = y_in;
+                } else {
+                    samples_cut_y[i] = y_out;
+                    samples_boost_y[i] = y_out;
+                }
+            }
+        }
+
+        painter.add(Shape::Callback(PaintCallback {
+            rect: plot,
+            callback: Arc::new(OscilloscopePaintData {
+                plot,
+                lim_active,
+                graph_enabled: self.settings.graph_enabled,
+                boost_on,
+                ceil_y,
+                floor_y,
+                gate_y,
+                grid_ys,
+                grid_col,
+                ceil_col,
+                ceil_thick,
+                floor_col,
+                floor_thick,
+                out_col,
+                sample_count,
+                samples_out_y,
+                samples_cut_y,
+                samples_boost_y,
+                has_cut,
+                has_boost,
+            }),
+        }));
 
         let tag_font = FontId::new(11.0, FontFamily::Name("semibold".into()));
         let tag_bg = Color32::from_rgba_unmultiplied(0x11, 0x14, 0x12, 232);
@@ -1595,18 +1553,6 @@ fn draw_custom_slider(
 
     resp.on_hover_text(tooltip).on_hover_cursor(egui::CursorIcon::PointingHand);
     changed
-}
-
-fn paint_dashed_hline(painter: &egui::Painter, x0: f32, x1: f32, y: f32, col: Color32, width: f32) {
-    let mut x = x0;
-    let dash = 6.0;
-    let gap = 4.0;
-    let stroke = Stroke::new(width, col);
-    while x < x1 {
-        let xe = (x + dash).min(x1);
-        painter.line_segment([Pos2::new(x, y), Pos2::new(xe, y)], stroke);
-        x += dash + gap;
-    }
 }
 
 fn paint_power_icon(p: &egui::Painter, r: Rect, col: Color32) {

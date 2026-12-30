@@ -304,6 +304,7 @@ pub struct AdaptiveTinnitusNotch {
     fft_ring: Vec<f32>,
     hann: Vec<f32>,
     fft_buf: Vec<Complex<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
     mag_band: Vec<f32>,
     neighbors: Vec<f32>,
     lo_bin: usize,
@@ -334,6 +335,7 @@ impl AdaptiveTinnitusNotch {
         let fft_n = 1024usize;
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(fft_n);
+        let fft_scratch_len = fft.get_inplace_scratch_len();
 
         let mut hann = vec![0.0f32; fft_n];
         for (i, h) in hann.iter_mut().enumerate() {
@@ -364,6 +366,7 @@ impl AdaptiveTinnitusNotch {
             fft_ring: vec![0.0; fft_n],
             hann,
             fft_buf: vec![Complex::new(0.0, 0.0); fft_n],
+            fft_scratch: vec![Complex::new(0.0, 0.0); fft_scratch_len],
             mag_band: vec![0.0; hi_bin.saturating_sub(lo_bin)],
             neighbors: Vec::with_capacity(32),
             lo_bin,
@@ -459,7 +462,8 @@ impl AdaptiveTinnitusNotch {
         for i in 0..self.fft_n {
             self.fft_buf[i] = Complex::new(self.fft_ring[i] * self.hann[i], 0.0);
         }
-        self.fft.process(&mut self.fft_buf);
+        self.fft
+            .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
 
         let band_len = self.hi_bin.saturating_sub(self.lo_bin);
         if band_len < 16 {
@@ -1107,6 +1111,10 @@ mod tests {
         }
         let atten_db = 20.0 * (in_rms / out_rms.max(1e-9)).log10();
         assert!(atten_db > 32.0, "expected >32 dB notch attenuation on 10.3 kHz ring, got {atten_db:.1} dB");
+        assert!(
+            notch.fft_scratch.len() >= notch.fft.get_inplace_scratch_len(),
+            "FFT scratch buffer must be pre-allocated for zero-alloc audio callbacks"
+        );
     }
 
     #[test]

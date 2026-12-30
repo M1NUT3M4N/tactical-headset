@@ -1,11 +1,12 @@
-//! Portable JSON configuration persistence for Tactical Headset v0.2.6.
+//! Portable JSON configuration persistence for Tactical Headset v0.2.7.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "v0.2.6";
-pub const APP_TITLE: &str = "Tactical Headset v0.2.6";
+pub const APP_VERSION: &str = "v0.2.7";
+pub const APP_TITLE: &str = "Tactical Headset v0.2.7";
 
 pub const DEFAULT_WIN_WIDTH: f32 = 780.0;
 pub const DEFAULT_WIN_HEIGHT: f32 = 490.0;
@@ -234,11 +235,48 @@ pub fn load_settings(path: &Path) -> LimiterSettings {
         .unwrap_or_default()
 }
 
+/// Atomically saves settings + personal presets via write-temp -> fsync -> rename,
+/// preventing truncated/corrupted JSON if the system loses power or crashes mid-save.
 pub fn save_settings(settings: &LimiterSettings, path: &Path) {
     let clean = settings.clone().clamped();
-    if let Ok(json) = serde_json::to_string_pretty(&clean) {
-        let _ = fs::write(path, json);
+    let Ok(json) = serde_json::to_string_pretty(&clean) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
     }
+    let tmp_name = format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tactical_headset_settings.json")
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let write_ok = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })()
+    .is_ok();
+
+    if !write_ok {
+        let _ = fs::remove_file(&tmp_path);
+        return;
+    }
+
+    for attempt in 0..3 {
+        if fs::rename(&tmp_path, path).is_ok() {
+            return;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
 }
 
 #[cfg(test)]
@@ -321,5 +359,36 @@ mod tests {
         assert_eq!(loaded.presets.len(), 1);
         assert!(loaded.active_preset.is_empty());
         assert_eq!(loaded.presets[0].name, "영화");
+    }
+
+    #[test]
+    fn test_atomic_save_settings_preserves_presets_without_tmp_residue() {
+        let dir = std::env::temp_dir().join(format!(
+            "tactical_headset_atomic_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let cfg_file = dir.join("tactical_headset_settings.json");
+        let tmp_file = dir.join("tactical_headset_settings.json.tmp");
+
+        let mut s = LimiterSettings::default();
+        s.ceiling_db = -21.5;
+        s.save_preset_from_current("배그");
+        save_settings(&s, &cfg_file);
+        assert!(cfg_file.exists());
+        assert!(!tmp_file.exists(), "temp file must be atomically renamed away");
+
+        // Overwrite existing file cleanly
+        s.ceiling_db = -16.0;
+        s.save_preset_from_current("발로란트");
+        save_settings(&s, &cfg_file);
+        assert!(!tmp_file.exists(), "temp file must not remain after overwrite");
+
+        let loaded = load_settings(&cfg_file);
+        assert_eq!(loaded.presets.len(), 2);
+        assert_eq!(loaded.active_preset, "발로란트");
+        assert_eq!(loaded.ceiling_db, -16.0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

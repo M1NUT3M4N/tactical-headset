@@ -8,8 +8,8 @@
 
 use crate::audio_device::{
     ensure_endpoint_unity_unmuted, find_preferred_real_headset, find_vbcable_capture_endpoint,
-    find_vbcable_input_endpoint, get_device_by_id, list_non_vbcable_playback_names,
-    EndpointVolumeWatcher,
+    find_vbcable_input_endpoint, get_default_playback_endpoint, get_device_by_id,
+    list_non_vbcable_playback_names, EndpointVolumeWatcher,
 };
 use crate::config::{DspParams, LimiterSettings};
 use crate::dsp::{
@@ -17,6 +17,7 @@ use crate::dsp::{
     StereoFrame, FLOOR_DB, LOOKAHEAD_MS,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -411,13 +412,32 @@ fn make_stereo_float32_format(sample_rate: u32) -> WAVEFORMATEXTENSIBLE {
     }
 }
 
+struct EventHandleGuard(HANDLE);
+
+impl Drop for EventHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 struct ActiveStreams {
     cap_thread: Option<JoinHandle<()>>,
     ren_thread: Option<JoinHandle<()>>,
+    out_id: String,
     out_name: String,
 }
 
 impl ActiveStreams {
+    fn is_alive(&self) -> bool {
+        let cap_ok = self.cap_thread.as_ref().is_some_and(|h| !h.is_finished());
+        let ren_ok = self.ren_thread.as_ref().is_some_and(|h| !h.is_finished());
+        cap_ok && ren_ok
+    }
+
     fn stop_and_join(&mut self, shared: &SharedState) {
         shared.stream_stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.cap_thread.take() {
@@ -436,7 +456,6 @@ fn open_wasapi_pair(
     ren_name: &str,
     buf_ms: i32,
 ) -> Result<ActiveStreams, String> {
-    let cap_dev = get_device_by_id(cap_id).map_err(|e| format!("VB-CABLE 열기 실패: {e}"))?;
     let ren_dev = get_device_by_id(ren_id).map_err(|e| format!("출력 장치 열기 실패: {e}"))?;
 
     // Probe native headset mix sample rate to prefer zero resampling
@@ -452,6 +471,7 @@ fn open_wasapi_pair(
         }
         sr
     };
+    drop(ren_dev);
 
     let primary_sr = if out_native_sr == 44100 || out_native_sr == 48000 {
         out_native_sr
@@ -472,79 +492,69 @@ fn open_wasapi_pair(
     let hns_duration = (wasapi_lat_ms * 10_000.0).round() as i64; // 100-ns units
     let ring_cap_ms = (buf_ms as f32 * 4.5).max(220.0);
 
-    // Verify we can initialize both clients with a matching sample rate first
-    let mut chosen_sr = None;
+    // Try candidate sample rates by actually starting both audio threads and awaiting their
+    // synchronous startup handshake (eliminates redundant double-Initialize AND guarantees
+    // dsp_ready is NEVER true if either WASAPI thread fails Initialize/SetEventHandle/Start).
     let mut last_err = String::new();
     for &sr in &rates {
-        let fmt = make_stereo_float32_format(sr);
-        let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        let test_res: Result<(), String> = unsafe {
-            let ac_in = cap_dev
-                .Activate::<IAudioClient>(CLSCTX_ALL, None)
-                .map_err(|e| e.to_string())?;
-            ac_in
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    flags,
-                    hns_duration,
-                    0,
-                    &fmt.Format as *const WAVEFORMATEX,
-                    None,
-                )
-                .map_err(|e| format!("Capture init {sr}Hz: {e}"))?;
+        let (pipe_tx, pipe_rx) = create_lockfree_audio_pipe(sr, ring_cap_ms, buf_ms as f32);
+        let (cap_ready_tx, cap_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let (ren_ready_tx, ren_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
-            let ac_out = ren_dev
-                .Activate::<IAudioClient>(CLSCTX_ALL, None)
-                .map_err(|e| e.to_string())?;
-            ac_out
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    flags,
-                    hns_duration,
-                    0,
-                    &fmt.Format as *const WAVEFORMATEX,
-                    None,
-                )
-                .map_err(|e| format!("Render init {sr}Hz: {e}"))?;
-            Ok(())
-        };
-        match test_res {
-            Ok(()) => {
-                chosen_sr = Some(sr);
-                break;
+        shared.stream_stop.store(false, Ordering::SeqCst);
+
+        let cap_id_owned = cap_id.to_string();
+        let ren_id_owned = ren_id.to_string();
+        let sh_cap = Arc::clone(shared);
+        let sh_ren = Arc::clone(shared);
+
+        let cap_thread = thread::Builder::new()
+            .name("WasapiCaptureDsp".into())
+            .spawn(move || {
+                run_capture_loop(sh_cap, cap_id_owned, sr, hns_duration, pipe_tx, cap_ready_tx)
+            })
+            .map_err(|e| e.to_string())?;
+
+        let ren_thread = thread::Builder::new()
+            .name("WasapiRenderOut".into())
+            .spawn(move || {
+                run_render_loop(sh_ren, ren_id_owned, sr, hns_duration, pipe_rx, ren_ready_tx)
+            })
+            .map_err(|e| e.to_string())?;
+
+        let timeout = Duration::from_secs(3);
+        let cap_res = cap_ready_rx
+            .recv_timeout(timeout)
+            .unwrap_or_else(|_| Err(format!("Capture start timeout {sr}Hz")));
+        let ren_res = ren_ready_rx
+            .recv_timeout(timeout)
+            .unwrap_or_else(|_| Err(format!("Render start timeout {sr}Hz")));
+
+        match (cap_res, ren_res) {
+            (Ok(()), Ok(())) => {
+                shared.active_sr.store(sr, Ordering::Relaxed);
+                shared.active_buffer_ms.store(buf_ms as u32, Ordering::Relaxed);
+                return Ok(ActiveStreams {
+                    cap_thread: Some(cap_thread),
+                    ren_thread: Some(ren_thread),
+                    out_id: ren_id.to_string(),
+                    out_name: ren_name.to_string(),
+                });
             }
-            Err(e) => last_err = e,
+            (c_r, r_r) => {
+                shared.stream_stop.store(true, Ordering::SeqCst);
+                let _ = cap_thread.join();
+                let _ = ren_thread.join();
+                last_err = match (c_r, r_r) {
+                    (Err(e), _) => e,
+                    (_, Err(e)) => e,
+                    _ => format!("DSP init failed {sr}Hz"),
+                };
+            }
         }
     }
 
-    let sr = chosen_sr.ok_or_else(|| format!("DSP 스트림 오류: {last_err}"))?;
-    shared.active_sr.store(sr, Ordering::Relaxed);
-    shared.active_buffer_ms.store(buf_ms as u32, Ordering::Relaxed);
-    let (pipe_tx, pipe_rx) = create_lockfree_audio_pipe(sr, ring_cap_ms, buf_ms as f32);
-    shared.stream_stop.store(false, Ordering::SeqCst);
-
-    let cap_id_owned = cap_id.to_string();
-    let ren_id_owned = ren_id.to_string();
-    let sh_cap = Arc::clone(shared);
-    let sh_ren = Arc::clone(shared);
-
-    let cap_thread = thread::Builder::new()
-        .name("WasapiCaptureDsp".into())
-        .spawn(move || run_capture_loop(sh_cap, cap_id_owned, sr, hns_duration, pipe_tx))
-        .map_err(|e| e.to_string())?;
-
-    let ren_thread = thread::Builder::new()
-        .name("WasapiRenderOut".into())
-        .spawn(move || run_render_loop(sh_ren, ren_id_owned, sr, hns_duration, pipe_rx))
-        .map_err(|e| e.to_string())?;
-
-    Ok(ActiveStreams {
-        cap_thread: Some(cap_thread),
-        ren_thread: Some(ren_thread),
-        out_name: ren_name.to_string(),
-    })
+    Err(format!("DSP 스트림 오류: {last_err}"))
 }
 
 fn run_capture_loop(
@@ -553,12 +563,13 @@ fn run_capture_loop(
     sr: u32,
     hns_duration: i64,
     mut pipe_tx: LockFreeAudioWriter,
+    ready_tx: SyncSender<Result<(), String>>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
-        let _ = (|| -> windows::core::Result<()> {
+        let init_res = (|| -> windows::core::Result<(IAudioClient, IAudioCaptureClient, EventHandleGuard)> {
             let dev = get_device_by_id(&cap_id)?;
             let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
             let fmt = make_stereo_float32_format(sr);
@@ -574,113 +585,130 @@ fn run_capture_loop(
                 None,
             )?;
 
-            let event: HANDLE = CreateEventW(None, false, false, None)?;
-            client.SetEventHandle(event)?;
+            let event = EventHandleGuard(CreateEventW(None, false, false, None)?);
+            client.SetEventHandle(event.0)?;
             let capture: IAudioCaptureClient = client.GetService()?;
             client.Start()?;
+            Ok((client, capture, event))
+        })();
 
-            let mut dsp = BrickwallDspProcessor::new(sr, LOOKAHEAD_MS);
-            let mut in_scratch: Vec<StereoFrame> = Vec::with_capacity(2048);
+        let (client, capture, event) = match init_res {
+            Ok(v) => {
+                let _ = ready_tx.send(Ok(()));
+                v
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("Capture init {sr}Hz: {e}")));
+                CoUninitialize();
+                return;
+            }
+        };
 
-            while !shared.stream_stop.load(Ordering::Relaxed) && !shared.stop_all.load(Ordering::Relaxed) {
-                let _ = WaitForSingleObject(event, 40);
-                if shared.stream_stop.load(Ordering::Relaxed) || shared.stop_all.load(Ordering::Relaxed) {
+        let mut dsp = BrickwallDspProcessor::new(sr, LOOKAHEAD_MS);
+        let mut in_scratch: Vec<StereoFrame> = Vec::with_capacity(2048);
+
+        while !shared.stream_stop.load(Ordering::Relaxed) && !shared.stop_all.load(Ordering::Relaxed) {
+            let _ = WaitForSingleObject(event.0, 40);
+            if shared.stream_stop.load(Ordering::Relaxed) || shared.stop_all.load(Ordering::Relaxed) {
+                break;
+            }
+
+            loop {
+                let pkt_len = match capture.GetNextPacketSize() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        shared.reopen_requested.store(true, Ordering::SeqCst);
+                        shared.stream_stop.store(true, Ordering::SeqCst);
+                        shared.notify_manager();
+                        break;
+                    }
+                };
+                if pkt_len == 0 {
                     break;
                 }
 
-                loop {
-                    let pkt_len = match capture.GetNextPacketSize() {
-                        Ok(n) => n,
-                        Err(_) => {
-                            shared.reopen_requested.store(true, Ordering::SeqCst);
-                            shared.stream_stop.store(true, Ordering::SeqCst);
-                            shared.notify_manager();
-                            break;
-                        }
-                    };
-                    if pkt_len == 0 {
-                        break;
-                    }
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut num_frames = 0u32;
+                let mut buf_flags = 0u32;
+                if capture
+                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut buf_flags, None, None)
+                    .is_err()
+                {
+                    shared.reopen_requested.store(true, Ordering::SeqCst);
+                    shared.stream_stop.store(true, Ordering::SeqCst);
+                    shared.notify_manager();
+                    break;
+                }
 
-                    let mut data_ptr: *mut u8 = std::ptr::null_mut();
-                    let mut num_frames = 0u32;
-                    let mut buf_flags = 0u32;
-                    if capture
-                        .GetBuffer(&mut data_ptr, &mut num_frames, &mut buf_flags, None, None)
-                        .is_err()
-                    {
-                        break;
-                    }
-
-                    let nf = num_frames as usize;
-                    if nf > 0 {
-                        in_scratch.resize(nf, [0.0, 0.0]);
-                        if (buf_flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
-                            in_scratch.fill([0.0, 0.0]);
-                        } else {
-                            let src = std::slice::from_raw_parts(data_ptr as *const StereoFrame, nf);
-                            in_scratch.copy_from_slice(src);
+                let nf = num_frames as usize;
+                if nf > 0 {
+                    in_scratch.resize(nf, [0.0, 0.0]);
+                    if (buf_flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
+                        in_scratch.fill([0.0, 0.0]);
+                    } else {
+                        let src = std::slice::from_raw_parts(data_ptr as *const StereoFrame, nf);
+                        for (dst, s) in in_scratch.iter_mut().zip(src.iter()) {
+                            dst[0] = if s[0].is_finite() { s[0] } else { 0.0 };
+                            dst[1] = if s[1].is_finite() { s[1] } else { 0.0 };
                         }
                     }
-                    let _ = capture.ReleaseBuffer(num_frames);
+                }
+                let _ = capture.ReleaseBuffer(num_frames);
 
-                    if nf == 0 {
-                        continue;
-                    }
+                if nf == 0 {
+                    continue;
+                }
 
-                    // Manual jitter scan sampling (single atomic check = zero lock cost when inactive)
-                    if shared.scan_active.load(Ordering::Relaxed) {
-                        if let Ok(mut sc) = shared.scan.try_lock() {
-                            if sc.active {
-                                let now = Instant::now();
-                                if let Some(prev) = sc.in_last {
-                                    let expected_ms = nf as f32 * 1000.0 / sr as f32;
-                                    let gap_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
-                                    let jit = (gap_ms - expected_ms).abs();
-                                    if jit > sc.max_jitter_ms {
-                                        sc.max_jitter_ms = jit;
-                                    }
+                // Manual jitter scan sampling (single atomic check = zero lock cost when inactive)
+                if shared.scan_active.load(Ordering::Relaxed) {
+                    if let Ok(mut sc) = shared.scan.try_lock() {
+                        if sc.active {
+                            let now = Instant::now();
+                            if let Some(prev) = sc.in_last {
+                                let expected_ms = nf as f32 * 1000.0 / sr as f32;
+                                let gap_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+                                let jit = (gap_ms - expected_ms).abs();
+                                if jit > sc.max_jitter_ms {
+                                    sc.max_jitter_ms = jit;
                                 }
-                                sc.in_last = Some(now);
                             }
+                            sc.in_last = Some(now);
                         }
                     }
+                }
 
-                    // Wait-free atomic load (zero Mutex, zero String clone, zero heap allocation!)
-                    let cfg = shared.dsp_params.load();
-                    let want_tel = shared.graph_active.load(Ordering::Relaxed);
-                    let offset_db = shared.headset_offset_db();
+                // Wait-free atomic load (zero Mutex, zero String clone, zero heap allocation!)
+                let cfg = shared.dsp_params.load();
+                let want_tel = shared.graph_active.load(Ordering::Relaxed);
+                let offset_db = shared.headset_offset_db();
 
-                    let (y_out, metrics) = dsp.process_block(&in_scratch[..nf], &cfg, offset_db, want_tel);
+                let (y_out, metrics) = dsp.process_block(&in_scratch[..nf], &cfg, offset_db, want_tel);
 
-                    // Wait-free SPSC ringbuf push (zero Mutex contention with render thread!)
-                    pipe_tx.write(y_out);
-                    if pipe_tx.overflows > 0 {
-                        shared.total_of.store(pipe_tx.overflows, Ordering::Relaxed);
-                    }
+                // Wait-free SPSC ringbuf push (zero Mutex contention with render thread!)
+                pipe_tx.write(y_out);
+                if pipe_tx.overflows > 0 {
+                    shared.total_of.store(pipe_tx.overflows, Ordering::Relaxed);
+                }
 
-                    if want_tel {
-                        if let Ok(mut lm) = shared.live.try_lock() {
-                            lm.in_db = metrics.in_db.max(lm.in_db - 1.5);
-                            lm.out_db = metrics.out_db.max(lm.out_db - 1.5);
-                            lm.gr_db = metrics.gr_db.max(lm.gr_db - 1.0);
-                            lm.boost_db = metrics.boost_db.max(lm.boost_db - 1.0);
-                            if metrics.tinnitus_cut_db > 1.0 {
-                                lm.tin_db = metrics.tinnitus_cut_db.max(lm.tin_db - 1.5);
-                                lm.tin_hz = metrics.tinnitus_freq_hz;
-                            } else {
-                                lm.tin_db = (lm.tin_db - 2.0).max(0.0);
-                            }
+                if want_tel {
+                    if let Ok(mut lm) = shared.live.try_lock() {
+                        lm.in_db = metrics.in_db.max(lm.in_db - 1.5);
+                        lm.out_db = metrics.out_db.max(lm.out_db - 1.5);
+                        lm.gr_db = metrics.gr_db.max(lm.gr_db - 1.0);
+                        lm.boost_db = metrics.boost_db.max(lm.boost_db - 1.0);
+                        if metrics.tinnitus_cut_db > 1.0 {
+                            lm.tin_db = metrics.tinnitus_cut_db.max(lm.tin_db - 1.5);
+                            lm.tin_hz = metrics.tinnitus_freq_hz;
+                        } else {
+                            lm.tin_db = (lm.tin_db - 2.0).max(0.0);
                         }
                     }
                 }
             }
+        }
 
-            let _ = client.Stop();
-            let _ = CloseHandle(event);
-            Ok(())
-        })();
-
+        let _ = client.Stop();
+        drop(event);
         CoUninitialize();
     }
 }
@@ -691,12 +719,13 @@ fn run_render_loop(
     sr: u32,
     hns_duration: i64,
     mut pipe_rx: LockFreeAudioReader,
+    ready_tx: SyncSender<Result<(), String>>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
-        let _ = (|| -> windows::core::Result<()> {
+        let init_res = (|| -> windows::core::Result<(IAudioClient, IAudioRenderClient, u32, EventHandleGuard)> {
             let dev = get_device_by_id(&ren_id)?;
             let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
             let fmt = make_stereo_float32_format(sr);
@@ -713,8 +742,8 @@ fn run_render_loop(
             )?;
 
             let buf_frames = client.GetBufferSize()?;
-            let event: HANDLE = CreateEventW(None, false, false, None)?;
-            client.SetEventHandle(event)?;
+            let event = EventHandleGuard(CreateEventW(None, false, false, None)?);
+            client.SetEventHandle(event.0)?;
             let render: IAudioRenderClient = client.GetService()?;
 
             // Pre-fill silence so Start() begins cleanly
@@ -723,45 +752,60 @@ fn run_render_loop(
                 let _ = render.ReleaseBuffer(buf_frames, 0);
             }
             client.Start()?;
+            Ok((client, render, buf_frames, event))
+        })();
 
-            while !shared.stream_stop.load(Ordering::Relaxed) && !shared.stop_all.load(Ordering::Relaxed) {
-                let _ = WaitForSingleObject(event, 40);
-                if shared.stream_stop.load(Ordering::Relaxed) || shared.stop_all.load(Ordering::Relaxed) {
+        let (client, render, buf_frames, event) = match init_res {
+            Ok(v) => {
+                let _ = ready_tx.send(Ok(()));
+                v
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("Render init {sr}Hz: {e}")));
+                CoUninitialize();
+                return;
+            }
+        };
+
+        while !shared.stream_stop.load(Ordering::Relaxed) && !shared.stop_all.load(Ordering::Relaxed) {
+            let _ = WaitForSingleObject(event.0, 40);
+            if shared.stream_stop.load(Ordering::Relaxed) || shared.stop_all.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let padding = match client.GetCurrentPadding() {
+                Ok(p) => p,
+                Err(_) => {
+                    shared.reopen_requested.store(true, Ordering::SeqCst);
+                    shared.stream_stop.store(true, Ordering::SeqCst);
+                    shared.notify_manager();
                     break;
                 }
+            };
+            let avail = buf_frames.saturating_sub(padding);
+            if avail == 0 {
+                continue;
+            }
 
-                let padding = match client.GetCurrentPadding() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        shared.reopen_requested.store(true, Ordering::SeqCst);
-                        shared.stream_stop.store(true, Ordering::SeqCst);
-                        shared.notify_manager();
-                        break;
-                    }
-                };
-                let avail = buf_frames.saturating_sub(padding);
-                if avail == 0 {
-                    continue;
-                }
-
-                if shared.scan_active.load(Ordering::Relaxed) {
-                    if let Ok(mut sc) = shared.scan.try_lock() {
-                        if sc.active {
-                            let now = Instant::now();
-                            if let Some(prev) = sc.out_last {
-                                let expected_ms = avail as f32 * 1000.0 / sr as f32;
-                                let gap_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
-                                let jit = (gap_ms - expected_ms).abs();
-                                if jit > sc.max_jitter_ms {
-                                    sc.max_jitter_ms = jit;
-                                }
+            if shared.scan_active.load(Ordering::Relaxed) {
+                if let Ok(mut sc) = shared.scan.try_lock() {
+                    if sc.active {
+                        let now = Instant::now();
+                        if let Some(prev) = sc.out_last {
+                            let expected_ms = avail as f32 * 1000.0 / sr as f32;
+                            let gap_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+                            let jit = (gap_ms - expected_ms).abs();
+                            if jit > sc.max_jitter_ms {
+                                sc.max_jitter_ms = jit;
                             }
-                            sc.out_last = Some(now);
                         }
+                        sc.out_last = Some(now);
                     }
                 }
+            }
 
-                if let Ok(ptr) = render.GetBuffer(avail) {
+            match render.GetBuffer(avail) {
+                Ok(ptr) => {
                     let dst = std::slice::from_raw_parts_mut(ptr as *mut StereoFrame, avail as usize);
                     // Lock-free SPSC drain + thread-private midpoint PI resampler (zero Mutex!)
                     pipe_rx.read_into(dst);
@@ -775,13 +819,17 @@ fn run_render_loop(
                     }
                     let _ = render.ReleaseBuffer(avail, 0);
                 }
+                Err(_) => {
+                    shared.reopen_requested.store(true, Ordering::SeqCst);
+                    shared.stream_stop.store(true, Ordering::SeqCst);
+                    shared.notify_manager();
+                    break;
+                }
             }
+        }
 
-            let _ = client.Stop();
-            let _ = CloseHandle(event);
-            Ok(())
-        })();
-
+        let _ = client.Stop();
+        drop(event);
         CoUninitialize();
     }
 }
@@ -875,9 +923,64 @@ fn run_manager(shared: Arc<SharedState>) {
     shared.device_list_requested.store(false, Ordering::Release);
 
     let mut last_vol_poll = Instant::now();
+    let mut last_device_watch = Instant::now();
 
     while !shared.stop_all.load(Ordering::Relaxed) {
-        if shared.reopen_requested.swap(false, Ordering::SeqCst) {
+        let mut need_reopen = shared.reopen_requested.swap(false, Ordering::SeqCst);
+
+        // Detect unexpected audio thread exit immediately so UI never reports healthy while silent
+        if dsp_ready {
+            let alive = active_streams.as_ref().is_some_and(ActiveStreams::is_alive);
+            if !alive {
+                dsp_ready = false;
+                need_reopen = true;
+            }
+        }
+
+        // Periodic hotplug recovery & automatic Windows default output device tracking
+        let watch_interval = if dsp_ready {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(1500)
+        };
+        if !need_reopen && last_device_watch.elapsed() >= watch_interval {
+            last_device_watch = Instant::now();
+            let cfg_snap = shared.settings.lock().map(|g| g.clone()).unwrap_or_default();
+
+            if !dsp_ready {
+                // Retry automatically whenever a headset is plugged back in or VB-CABLE becomes active
+                let has_vbc = find_vbcable_input_endpoint().is_some()
+                    && find_vbcable_capture_endpoint().is_some();
+                let target = find_preferred_real_headset(&cfg_snap.output_device);
+                if has_vbc && target.is_some() {
+                    need_reopen = true;
+                } else {
+                    vbcable_missing = !has_vbc;
+                    if let Some(ep) = target {
+                        device_name = ep.friendly_name;
+                    } else {
+                        device_name = "장치 없음".into();
+                    }
+                }
+            } else if let Some(ref st) = active_streams {
+                if cfg_snap.output_device.is_empty() {
+                    // Auto mode: track Windows default playback device switches
+                    if let Some(def_ep) = get_default_playback_endpoint() {
+                        if !def_ep.is_vbcable && def_ep.endpoint_id != st.out_id {
+                            need_reopen = true;
+                        }
+                    }
+                } else if let Some(pref_ep) = find_preferred_real_headset(&cfg_snap.output_device) {
+                    // Manual mode: automatically return to user's chosen headset if it reconnects
+                    if pref_ep.endpoint_id != st.out_id {
+                        need_reopen = true;
+                    }
+                }
+            }
+        }
+
+        if need_reopen {
+            last_device_watch = Instant::now();
             init_pipeline(
                 &mut vol_watcher,
                 &mut active_streams,
@@ -958,8 +1061,10 @@ fn run_manager(shared: Arc<SharedState>) {
 
         let wait_dur = if graph_on {
             Duration::from_millis(66)
+        } else if !dsp_ready {
+            Duration::from_millis(1500)
         } else {
-            Duration::from_secs(3)
+            Duration::from_secs(2)
         };
         let (lock, cv) = &shared.wakeup;
         if let Ok(mut guard) = lock.lock() {
